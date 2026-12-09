@@ -1637,6 +1637,7 @@ pub fn launch_downloaded_update(downloaded: &Path) -> Result<(), String> {
         .to_ascii_lowercase();
     if name.ends_with(".exe") && name.contains("setup") {
         std::process::Command::new(downloaded)
+            .arg("/SILENT")
             .spawn()
             .map_err(|e| format!("Failed to launch installer: {e}"))?;
         return Ok(());

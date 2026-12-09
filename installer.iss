@@ -18,6 +18,9 @@ SolidCompression=yes
 WizardStyle=modern
 SetupIconFile=assets\icon.ico
 UninstallDisplayIcon={app}\rustdir.exe
+UsePreviousAppDir=yes
+UsePreviousTasks=yes
+CloseApplications=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -35,4 +38,4 @@ Name: "{group}\RustDir"; Filename: "{app}\rustdir.exe"; IconFilename: "{app}\rus
 Name: "{autodesktop}\RustDir"; Filename: "{app}\rustdir.exe"; IconFilename: "{app}\rustdir.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\rustdir.exe"; Description: "{cm:LaunchProgram,RustDir}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\rustdir.exe"; Description: "{cm:LaunchProgram,RustDir}"; Flags: nowait postinstall
