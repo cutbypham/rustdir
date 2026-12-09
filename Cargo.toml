@@ -1,0 +1,17 @@
+[package]
+name = "rustdir"
+version = "0.2.0"
+edition = "2024"
+description = "A fast Windows file manager in Rust with Miller columns and Chrome-style vertical tabs."
+license = "MIT"
+repository = "https://github.com/cutbypham/rustdir"
+
+[dependencies]
+eframe = "0.38.0"
+trash = "5.4.0"
+opener = "0.9.0"
+chrono = "0.4.45"
+dirs = "7.0.0"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }

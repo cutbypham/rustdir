@@ -1,0 +1,3201 @@
+use crate::fs_ops::{
+    self, DriveInfo, FileEntry, SortBy, SortOrder, compute_dir_size, format_drive_free_gb,
+    format_drive_free_total_gb, format_size, fuzzy_match, fuzzy_match_indices, path_breadcrumbs,
+    read_dir_entries, search_dir_recursive,
+};
+use eframe::egui;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+
+// Chrome Material 3 Dark palette
+const ACCENT_BLUE: egui::Color32 = egui::Color32::from_rgb(138, 180, 248); // #8AB4F8
+const CHROME_BLUE_STRONG: egui::Color32 = egui::Color32::from_rgb(26, 115, 232); // #1A73E8
+const CHROME_SELECTED_BG: egui::Color32 = egui::Color32::from_rgb(0, 74, 119); // #004A77
+const CHROME_SELECTED_FG: egui::Color32 = egui::Color32::from_rgb(232, 240, 254); // #E8F0FE
+const BG_DARK: egui::Color32 = egui::Color32::from_rgb(32, 33, 36); // #202124
+const BG_TABS: egui::Color32 = egui::Color32::from_rgb(27, 28, 31); // #1B1C1F
+const BG_SURFACE: egui::Color32 = egui::Color32::from_rgb(40, 42, 46); // #282A2E
+const BG_ROW_ALT: egui::Color32 = egui::Color32::from_rgb(36, 38, 42); // #24262A
+const BG_HOVER: egui::Color32 = egui::Color32::from_rgb(53, 55, 60); // #35373C
+const TEXT_PRIMARY: egui::Color32 = egui::Color32::from_rgb(232, 234, 237); // #E8EAED
+const TEXT_SECONDARY: egui::Color32 = egui::Color32::from_rgb(154, 160, 166); // #9AA0A6
+const OUTLINE_SUBTLE: egui::Color32 = egui::Color32::from_rgb(60, 64, 67); // #3C4043
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClipboardOp {
+    Copy,
+    Cut,
+}
+
+#[derive(Debug, Clone)]
+struct FileClipboard {
+    op: ClipboardOp,
+    paths: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+enum ActiveModal {
+    NewFolder { input: String },
+    NewFile { input: String },
+    Rename { target: PathBuf, input: String },
+    ConfirmTrash { targets: Vec<PathBuf> },
+}
+
+#[derive(Debug, Clone)]
+enum PendingAction {
+    Navigate(PathBuf),
+    Open(PathBuf),
+    OpenInNewTab(PathBuf),
+    Copy(Vec<PathBuf>),
+    Cut(Vec<PathBuf>),
+    Paste(PathBuf),
+    StartRename(PathBuf),
+    StartNewFolder,
+    StartNewFile,
+    RequestTrash(Vec<PathBuf>),
+    CopyPath(PathBuf),
+    MoveTo(Vec<PathBuf>, PathBuf),
+    CopyTo(Vec<PathBuf>, PathBuf),
+    Refresh,
+}
+
+#[derive(Debug, Clone)]
+struct TabState {
+    id: u64,
+    pinned: bool,
+    current_path: PathBuf,
+    history: Vec<PathBuf>,
+    history_index: usize,
+    entries: Vec<FileEntry>,
+    selected: HashSet<PathBuf>,
+    last_clicked: Option<PathBuf>,
+    filter: String,
+    recursive_search: bool,
+    ancestor_columns: Vec<(PathBuf, Vec<FileEntry>)>,
+}
+
+impl TabState {
+    fn new(id: u64, path: PathBuf, pinned: bool) -> Self {
+        Self {
+            id,
+            pinned,
+            current_path: path.clone(),
+            history: vec![path],
+            history_index: 0,
+            entries: Vec::new(),
+            selected: HashSet::new(),
+            last_clicked: None,
+            filter: String::new(),
+            recursive_search: false,
+            ancestor_columns: Vec::new(),
+        }
+    }
+
+    fn title(&self) -> String {
+        let cur = self
+            .current_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty());
+        let parent = self
+            .current_path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty());
+
+        match (parent, cur) {
+            (Some(p), Some(c)) => format!("{p}/{c}"),
+            (None, Some(c)) => {
+                if let Some(root) = self.current_path.parent() {
+                    let r = root.to_string_lossy();
+                    let r = r.trim_end_matches('\\');
+                    format!("{r}/{c}")
+                } else {
+                    c.to_string()
+                }
+            }
+            _ => self.current_path.to_string_lossy().to_string(),
+        }
+    }
+}
+
+fn highlighted_name_job(
+    icon: &str,
+    name: &str,
+    query: &str,
+    base_color: egui::Color32,
+    is_selected: bool,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let font_id = egui::FontId::proportional(12.5);
+    let normal_fmt = egui::TextFormat {
+        font_id: font_id.clone(),
+        color: base_color,
+        ..Default::default()
+    };
+
+    job.append(&format!("{icon} "), 0.0, normal_fmt.clone());
+
+    let matched_indices: HashSet<usize> = if query.trim().is_empty() {
+        HashSet::new()
+    } else {
+        fuzzy_match_indices(query, name)
+            .map(|(_, idxs)| idxs.into_iter().collect())
+            .unwrap_or_default()
+    };
+
+    if matched_indices.is_empty() {
+        job.append(name, 0.0, normal_fmt);
+        return job;
+    }
+
+    let match_bg = if is_selected {
+        egui::Color32::from_rgb(0, 82, 148)
+    } else {
+        egui::Color32::from_rgb(74, 58, 16)
+    };
+    let match_fg = egui::Color32::from_rgb(255, 213, 79);
+    let match_fmt = egui::TextFormat {
+        font_id,
+        color: match_fg,
+        background: match_bg,
+        ..Default::default()
+    };
+
+    let mut run = String::new();
+    let mut run_is_match = false;
+    for (idx, ch) in name.chars().enumerate() {
+        let is_m = matched_indices.contains(&idx);
+        if idx == 0 {
+            run_is_match = is_m;
+            run.push(ch);
+        } else if is_m == run_is_match {
+            run.push(ch);
+        } else {
+            job.append(
+                &run,
+                0.0,
+                if run_is_match {
+                    match_fmt.clone()
+                } else {
+                    normal_fmt.clone()
+                },
+            );
+            run.clear();
+            run.push(ch);
+            run_is_match = is_m;
+        }
+    }
+    if !run.is_empty() {
+        job.append(
+            &run,
+            0.0,
+            if run_is_match { match_fmt } else { normal_fmt },
+        );
+    }
+
+    job
+}
+
+fn entry_icon(entry: &FileEntry) -> &'static str {
+    if entry.is_dir {
+        return "📁";
+    }
+    match entry.extension.as_str() {
+        "rs" | "py" | "js" | "ts" | "c" | "cpp" | "h" | "go" | "java" => "💻",
+        "toml" | "json" | "yaml" | "yml" | "xml" | "ini" => "⚙",
+        "md" | "txt" | "log" | "csv" => "📝",
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" => "🖼",
+        "mp3" | "wav" | "flac" | "ogg" => "🎵",
+        "mp4" | "mkv" | "avi" | "mov" => "🎬",
+        "zip" | "7z" | "rar" | "tar" | "gz" => "📦",
+        "exe" | "msi" | "bat" | "ps1" => "⚡",
+        "pdf" => "📕",
+        _ => "📄",
+    }
+}
+
+fn session_file_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("rustdir").join("session.txt"))
+}
+
+pub struct WindowPrefs {
+    pub maximized: bool,
+    pub size: [f32; 2],
+    pub pos: Option<[f32; 2]>,
+}
+
+impl Default for WindowPrefs {
+    fn default() -> Self {
+        Self {
+            maximized: true,
+            size: [1240.0, 760.0],
+            pos: None,
+        }
+    }
+}
+
+pub fn load_window_prefs() -> WindowPrefs {
+    let Some(path) = session_file_path() else {
+        return WindowPrefs::default();
+    };
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return WindowPrefs::default();
+    };
+    let mut prefs = WindowPrefs::default();
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("win_maximized=") {
+            prefs.maximized = rest.trim() == "1" || rest.trim().eq_ignore_ascii_case("true");
+        } else if let Some(rest) = line.strip_prefix("win_size=") {
+            if let Some((w, h)) = rest.split_once(',') {
+                if let (Ok(w), Ok(h)) = (w.trim().parse::<f32>(), h.trim().parse::<f32>()) {
+                    prefs.size = [w.max(820.0), h.max(520.0)];
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("win_pos=") {
+            if let Some((x, y)) = rest.split_once(',') {
+                if let (Ok(x), Ok(y)) = (x.trim().parse::<f32>(), y.trim().parse::<f32>()) {
+                    prefs.pos = Some([x, y]);
+                }
+            }
+        }
+    }
+    prefs
+}
+
+struct SessionData {
+    tabs: Vec<TabState>,
+    active_tab: usize,
+    tabs_width: f32,
+    pinned_height: f32,
+    name_col_width: f32,
+    window: WindowPrefs,
+    path_sorts: HashMap<PathBuf, (SortBy, SortOrder)>,
+}
+
+fn sort_to_str(by: SortBy, order: SortOrder) -> (&'static str, &'static str) {
+    let b = match by {
+        SortBy::Name => "name",
+        SortBy::Size => "size",
+        SortBy::Modified => "modified",
+    };
+    let o = match order {
+        SortOrder::Asc => "asc",
+        SortOrder::Desc => "desc",
+    };
+    (b, o)
+}
+
+fn str_to_sort(by: &str, order: &str) -> Option<(SortBy, SortOrder)> {
+    let b = match by.trim() {
+        "name" => SortBy::Name,
+        "size" => SortBy::Size,
+        "modified" => SortBy::Modified,
+        _ => return None,
+    };
+    let o = match order.trim() {
+        "asc" => SortOrder::Asc,
+        "desc" => SortOrder::Desc,
+        _ => return None,
+    };
+    Some((b, o))
+}
+
+fn save_session_to(
+    path: &Path,
+    tabs: &[TabState],
+    active_tab: usize,
+    tabs_width: f32,
+    pinned_height: f32,
+    name_col_width: f32,
+    window: &WindowPrefs,
+    path_sorts: &HashMap<PathBuf, (SortBy, SortOrder)>,
+) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let max_flag = if window.maximized { 1 } else { 0 };
+    let mut out = format!(
+        "active={active_tab}\ntabs_width={tabs_width:.1}\npinned_height={pinned_height:.1}\nname_col_width={name_col_width:.1}\nwin_maximized={max_flag}\nwin_size={:.1},{:.1}\n",
+        window.size[0], window.size[1]
+    );
+    if let Some([x, y]) = window.pos {
+        out.push_str(&format!("win_pos={x:.1},{y:.1}\n"));
+    }
+    for tab in tabs {
+        let pin = if tab.pinned { 1 } else { 0 };
+        out.push_str(&format!("tab|{pin}|{}\n", tab.current_path.display()));
+    }
+    for (dir, (by, ord)) in path_sorts {
+        let (b, o) = sort_to_str(*by, *ord);
+        out.push_str(&format!("sort|{b}|{o}|{}\n", dir.display()));
+    }
+    let _ = std::fs::write(path, out);
+}
+
+fn load_session_from(path: &Path) -> Option<SessionData> {
+    let content = std::fs::read_to_string(path).ok()?;
+    let mut active_tab = 0usize;
+    let mut tabs_width = 150.0f32;
+    let mut pinned_height = 48.0f32;
+    let mut name_col_width = 320.0f32;
+    let mut window = WindowPrefs::default();
+    let mut tabs = Vec::new();
+    let mut path_sorts = HashMap::new();
+    let mut next_id = 1u64;
+    let mut seen_pinned = false;
+
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("active=") {
+            if let Ok(idx) = rest.trim().parse::<usize>() {
+                active_tab = idx;
+            }
+        } else if let Some(rest) = line.strip_prefix("tabs_width=") {
+            if let Ok(w) = rest.trim().parse::<f32>() {
+                tabs_width = w.clamp(100.0, 420.0);
+            }
+        } else if let Some(rest) = line.strip_prefix("pinned_height=") {
+            if let Ok(h) = rest.trim().parse::<f32>() {
+                pinned_height = h.clamp(28.0, 400.0);
+            }
+        } else if let Some(rest) = line.strip_prefix("name_col_width=") {
+            if let Ok(w) = rest.trim().parse::<f32>() {
+                name_col_width = w.clamp(140.0, 900.0);
+            }
+        } else if let Some(rest) = line.strip_prefix("win_maximized=") {
+            window.maximized = rest.trim() == "1" || rest.trim().eq_ignore_ascii_case("true");
+        } else if let Some(rest) = line.strip_prefix("win_size=") {
+            if let Some((w, h)) = rest.split_once(',') {
+                if let (Ok(w), Ok(h)) = (w.trim().parse::<f32>(), h.trim().parse::<f32>()) {
+                    window.size = [w.max(820.0), h.max(520.0)];
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("win_pos=") {
+            if let Some((x, y)) = rest.split_once(',') {
+                if let (Ok(x), Ok(y)) = (x.trim().parse::<f32>(), y.trim().parse::<f32>()) {
+                    window.pos = Some([x, y]);
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("tab|") {
+            if let Some((pin_str, dir_str)) = rest.split_once('|') {
+                let want_pin = pin_str.trim() == "1";
+                let pinned = want_pin && !seen_pinned;
+                if pinned {
+                    seen_pinned = true;
+                }
+                let dir = PathBuf::from(dir_str.trim());
+                if dir.is_dir() && !tabs.iter().any(|t: &TabState| t.current_path == dir) {
+                    tabs.push(TabState::new(next_id, dir, pinned));
+                    next_id += 1;
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("sort|") {
+            let mut parts = rest.splitn(3, '|');
+            if let (Some(by), Some(ord), Some(dir)) = (parts.next(), parts.next(), parts.next()) {
+                if let Some(pair) = str_to_sort(by, ord) {
+                    path_sorts.insert(PathBuf::from(dir.trim()), pair);
+                }
+            }
+        }
+    }
+
+    if tabs.is_empty() {
+        None
+    } else {
+        let clamped_active = active_tab.min(tabs.len() - 1);
+        Some(SessionData {
+            tabs,
+            active_tab: clamped_active,
+            tabs_width,
+            pinned_height,
+            name_col_width,
+            window,
+            path_sorts,
+        })
+    }
+}
+
+fn default_user_dir() -> PathBuf {
+    dirs::home_dir()
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from(r"C:\"))
+}
+
+pub struct FileManagerApp {
+    tabs: Vec<TabState>,
+    active_tab: usize,
+    next_tab_id: u64,
+
+    drives: Vec<DriveInfo>,
+    show_hidden: bool,
+    sort_by: SortBy,
+    sort_order: SortOrder,
+
+    editing_path: bool,
+    path_input: String,
+    focus_filter: bool,
+    scroll_to_selected: bool,
+
+    clipboard: Option<FileClipboard>,
+    modal: Option<ActiveModal>,
+    status_message: String,
+    status_is_error: bool,
+
+    search_gen: u64,
+    search_in_flight: bool,
+    search_rx: Option<Receiver<(u64, usize, Vec<FileEntry>)>>,
+
+    folder_sizes: HashMap<PathBuf, u64>,
+    folder_size_requested: HashSet<PathBuf>,
+    dir_size_tx: Sender<PathBuf>,
+    dir_size_rx: Receiver<(PathBuf, u64)>,
+
+    tabs_width: f32,
+    pinned_height: f32,
+    name_col_width: f32,
+    window_prefs: WindowPrefs,
+    path_sorts: HashMap<PathBuf, (SortBy, SortOrder)>,
+
+    drag_payload: Option<Vec<PathBuf>>,
+    marquee_start: Option<egui::Pos2>,
+    marquee_button: Option<egui::PointerButton>,
+    tab_search: String,
+}
+
+impl FileManagerApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = BG_DARK;
+        visuals.window_fill = BG_SURFACE;
+        visuals.extreme_bg_color = BG_TABS;
+        visuals.faint_bg_color = BG_ROW_ALT;
+        visuals.override_text_color = Some(TEXT_PRIMARY);
+        visuals.selection.bg_fill = CHROME_SELECTED_BG;
+        visuals.selection.stroke = egui::Stroke::new(1.0, ACCENT_BLUE);
+        visuals.widgets.noninteractive.bg_fill = BG_DARK;
+        visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, TEXT_SECONDARY);
+        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, OUTLINE_SUBTLE);
+        visuals.widgets.inactive.bg_fill = BG_SURFACE;
+        visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, TEXT_PRIMARY);
+        visuals.widgets.hovered.bg_fill = BG_HOVER;
+        visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, TEXT_PRIMARY);
+        visuals.widgets.active.bg_fill = CHROME_SELECTED_BG;
+        visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0, CHROME_SELECTED_FG);
+        visuals.window_corner_radius = egui::CornerRadius::same(10);
+        cc.egui_ctx.set_visuals(visuals);
+        cc.egui_ctx.global_style_mut(|s| {
+            s.animation_time = 0.0;
+        });
+
+        let session = session_file_path()
+            .and_then(|p| load_session_from(&p))
+            .unwrap_or_else(|| SessionData {
+                tabs: vec![TabState::new(1, default_user_dir(), false)],
+                active_tab: 0,
+                tabs_width: 150.0,
+                pinned_height: 48.0,
+                name_col_width: 320.0,
+                window: WindowPrefs::default(),
+                path_sorts: HashMap::new(),
+            });
+        let tabs = session.tabs;
+        let active_tab = session.active_tab;
+        let next_tab_id = tabs.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+        let initial_path = tabs[active_tab].current_path.clone();
+        let (init_sort_by, init_sort_order) = session
+            .path_sorts
+            .get(&initial_path)
+            .copied()
+            .unwrap_or((SortBy::Name, SortOrder::Asc));
+
+        let (dir_size_tx, worker_rx) = mpsc::channel::<PathBuf>();
+        let (worker_tx, dir_size_rx) = mpsc::channel::<(PathBuf, u64)>();
+        std::thread::spawn(move || {
+            while let Ok(dir) = worker_rx.recv() {
+                let sz = compute_dir_size(&dir);
+                if worker_tx.send((dir, sz)).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut app = Self {
+            tabs,
+            active_tab,
+            next_tab_id,
+            drives: fs_ops::list_drives(),
+            show_hidden: false,
+            sort_by: init_sort_by,
+            sort_order: init_sort_order,
+            editing_path: false,
+            path_input: initial_path.to_string_lossy().to_string(),
+            focus_filter: false,
+            scroll_to_selected: false,
+            clipboard: None,
+            modal: None,
+            status_message: "Ready".to_string(),
+            status_is_error: false,
+            search_gen: 0,
+            search_in_flight: false,
+            search_rx: None,
+            folder_sizes: HashMap::new(),
+            folder_size_requested: HashSet::new(),
+            dir_size_tx,
+            dir_size_rx,
+            tabs_width: session.tabs_width,
+            pinned_height: session.pinned_height,
+            name_col_width: session.name_col_width,
+            window_prefs: session.window,
+            path_sorts: session.path_sorts,
+            drag_payload: None,
+            marquee_start: None,
+            marquee_button: None,
+            tab_search: String::new(),
+        };
+
+        app.reload_active_tab();
+        app
+    }
+
+    fn tab(&self) -> &TabState {
+        &self.tabs[self.active_tab]
+    }
+
+    fn tab_mut(&mut self) -> &mut TabState {
+        &mut self.tabs[self.active_tab]
+    }
+
+    fn save_session(&self) {
+        if let Some(path) = session_file_path() {
+            save_session_to(
+                &path,
+                &self.tabs,
+                self.active_tab,
+                self.tabs_width,
+                self.pinned_height,
+                self.name_col_width,
+                &self.window_prefs,
+                &self.path_sorts,
+            );
+        }
+    }
+
+    fn apply_sort_for_current_path(&mut self) {
+        let (by, ord) = self
+            .path_sorts
+            .get(&self.tab().current_path)
+            .copied()
+            .unwrap_or((SortBy::Name, SortOrder::Asc));
+        self.sort_by = by;
+        self.sort_order = ord;
+    }
+
+    fn set_status(&mut self, msg: impl Into<String>, is_error: bool) {
+        self.status_message = msg.into();
+        self.status_is_error = is_error;
+    }
+
+    fn new_tab(&mut self, path: PathBuf, pinned: bool) {
+        if let Some(existing_idx) = self.tabs.iter().position(|t| t.current_path == path) {
+            self.tabs[existing_idx].filter.clear();
+            self.tabs[existing_idx].recursive_search = false;
+            self.switch_to_tab(existing_idx);
+            self.reload_active_tab();
+            return;
+        }
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let tab = TabState::new(id, path, pinned);
+        if pinned {
+            let insert_at = self.tabs.iter().filter(|t| t.pinned).count();
+            self.tabs.insert(insert_at, tab);
+            self.active_tab = insert_at;
+        } else {
+            self.tabs.push(tab);
+            self.active_tab = self.tabs.len() - 1;
+        }
+        self.editing_path = false;
+        self.path_input = self.tab().current_path.to_string_lossy().to_string();
+        self.reload_active_tab();
+        self.save_session();
+    }
+
+    fn close_tab(&mut self, idx: usize) {
+        if idx >= self.tabs.len() || self.tabs[idx].pinned {
+            return;
+        }
+        if self.tabs.len() <= 1 {
+            let id = self.tabs[0].id;
+            self.tabs[0] = TabState::new(id, default_user_dir(), false);
+            self.active_tab = 0;
+            self.editing_path = false;
+            self.path_input = self.tab().current_path.to_string_lossy().to_string();
+            self.reload_active_tab();
+            self.save_session();
+            return;
+        }
+        self.tabs.remove(idx);
+        if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        } else if self.active_tab > idx {
+            self.active_tab -= 1;
+        }
+        self.editing_path = false;
+        self.path_input = self.tab().current_path.to_string_lossy().to_string();
+        self.reload_active_tab();
+        self.save_session();
+    }
+
+    fn toggle_pin_tab(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        let active_id = self.tabs[self.active_tab].id;
+        let was_pinned = self.tabs[idx].pinned;
+        let mut tab = self.tabs.remove(idx);
+
+        // App allows at most one pinned tab at a time.
+        for t in &mut self.tabs {
+            t.pinned = false;
+        }
+        tab.pinned = !was_pinned;
+
+        if tab.pinned {
+            self.tabs.insert(0, tab);
+        } else {
+            self.tabs.insert(0, tab);
+        }
+
+        if let Some(new_active) = self.tabs.iter().position(|t| t.id == active_id) {
+            self.active_tab = new_active;
+        }
+        self.save_session();
+    }
+
+    fn close_other_tabs(&mut self, keep_idx: usize) {
+        if keep_idx >= self.tabs.len() {
+            return;
+        }
+        let keep_id = self.tabs[keep_idx].id;
+        self.tabs.retain(|t| t.pinned || t.id == keep_id);
+        if let Some(pos) = self.tabs.iter().position(|t| t.id == keep_id) {
+            self.active_tab = pos;
+        } else {
+            self.active_tab = 0;
+        }
+        self.reload_active_tab();
+        self.save_session();
+    }
+
+    fn switch_to_tab(&mut self, idx: usize) {
+        if idx < self.tabs.len() && idx != self.active_tab {
+            self.active_tab = idx;
+            self.editing_path = false;
+            self.path_input = self.tab().current_path.to_string_lossy().to_string();
+            self.reload_active_tab();
+            self.save_session();
+        }
+    }
+
+    fn navigate_to(&mut self, target: PathBuf) {
+        if !target.exists() {
+            self.set_status(format!("Path does not exist: {}", target.display()), true);
+            return;
+        }
+        if target.is_file() {
+            if let Err(e) = fs_ops::open_item(&target) {
+                self.set_status(e, true);
+            }
+            return;
+        }
+        if let Some(existing_idx) = self
+            .tabs
+            .iter()
+            .enumerate()
+            .position(|(i, t)| i != self.active_tab && t.current_path == target)
+        {
+            self.switch_to_tab(existing_idx);
+            return;
+        }
+        if self.tab().pinned {
+            if target != self.tab().current_path {
+                self.new_tab(target, false);
+            }
+            return;
+        }
+        {
+            let tab = self.tab_mut();
+            if target != tab.current_path {
+                tab.history.truncate(tab.history_index + 1);
+                tab.history.push(target.clone());
+                tab.history_index = tab.history.len() - 1;
+                tab.current_path = target;
+                tab.selected.clear();
+                tab.last_clicked = None;
+                tab.filter.clear();
+                tab.recursive_search = false;
+            }
+        }
+        self.editing_path = false;
+        self.path_input = self.tab().current_path.to_string_lossy().to_string();
+        self.reload_active_tab();
+        self.save_session();
+    }
+
+    fn go_back(&mut self) {
+        if self.tab().pinned {
+            return;
+        }
+        let changed = {
+            let tab = self.tab_mut();
+            if tab.history_index > 0 {
+                tab.history_index -= 1;
+                tab.current_path = tab.history[tab.history_index].clone();
+                tab.selected.clear();
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.path_input = self.tab().current_path.to_string_lossy().to_string();
+            self.reload_active_tab();
+        }
+    }
+
+    fn go_forward(&mut self) {
+        if self.tab().pinned {
+            return;
+        }
+        let changed = {
+            let tab = self.tab_mut();
+            if tab.history_index + 1 < tab.history.len() {
+                tab.history_index += 1;
+                tab.current_path = tab.history[tab.history_index].clone();
+                tab.selected.clear();
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.path_input = self.tab().current_path.to_string_lossy().to_string();
+            self.reload_active_tab();
+        }
+    }
+
+    fn enter_dir_select_first(&mut self, dir: PathBuf) {
+        self.navigate_to(dir);
+        let tab = &mut self.tabs[self.active_tab];
+        if let Some(first) = tab.entries.first() {
+            let p = first.path.clone();
+            tab.selected.clear();
+            tab.selected.insert(p.clone());
+            tab.last_clicked = Some(p);
+            self.scroll_to_selected = true;
+        }
+    }
+
+    fn go_up(&mut self) {
+        let child_path = self.tab().current_path.clone();
+        if let Some(parent) = child_path.parent().map(|p| p.to_path_buf()) {
+            let was_pinned = self.tab().pinned;
+            self.navigate_to(parent);
+            if !was_pinned {
+                let tab = &mut self.tabs[self.active_tab];
+                if tab.entries.iter().any(|e| e.path == child_path) {
+                    tab.selected.clear();
+                    tab.selected.insert(child_path.clone());
+                    tab.last_clicked = Some(child_path);
+                    self.scroll_to_selected = true;
+                }
+            }
+        }
+    }
+
+    fn reload_active_tab(&mut self) {
+        self.apply_sort_for_current_path();
+        let show_hidden = self.show_hidden;
+        let sort_by = self.sort_by;
+        let sort_order = self.sort_order;
+
+        let (is_recursive, has_filter, cur_path, filter_str) = {
+            let tab = &self.tabs[self.active_tab];
+            (
+                tab.recursive_search,
+                !tab.filter.trim().is_empty(),
+                tab.current_path.clone(),
+                tab.filter.clone(),
+            )
+        };
+
+        if is_recursive && has_filter {
+            self.search_gen += 1;
+            let gen_id = self.search_gen;
+            let tab_idx = self.active_tab;
+            let (tx, rx) = mpsc::channel();
+            self.search_rx = Some(rx);
+            self.search_in_flight = true;
+            self.set_status("Searching subfolders...", false);
+
+            std::thread::spawn(move || {
+                let entries = search_dir_recursive(&cur_path, show_hidden, &filter_str, 300);
+                let _ = tx.send((gen_id, tab_idx, entries));
+            });
+        } else {
+            self.search_gen += 1;
+            self.search_in_flight = false;
+            self.search_rx = None;
+            let res = read_dir_entries(&cur_path, show_hidden, &filter_str, sort_by, sort_order);
+            match res {
+                Ok(entries) => {
+                    let count = entries.len();
+                    for e in &entries {
+                        if e.is_dir
+                            && !self.folder_sizes.contains_key(&e.path)
+                            && self.folder_size_requested.insert(e.path.clone())
+                        {
+                            let _ = self.dir_size_tx.send(e.path.clone());
+                        }
+                    }
+                    self.tabs[self.active_tab].entries = entries;
+                    self.set_status(format!("{count} items"), false);
+                }
+                Err(e) => {
+                    self.tabs[self.active_tab].entries.clear();
+                    self.set_status(e, true);
+                }
+            }
+        }
+
+        self.rebuild_ancestor_columns();
+    }
+
+    fn rebuild_ancestor_columns(&mut self) {
+        let show_hidden = self.show_hidden;
+        let crumbs = path_breadcrumbs(&self.tabs[self.active_tab].current_path);
+        // All breadcrumbs except the last one (which is shown in the wide Details pane)
+        let ancestor_count = crumbs.len().saturating_sub(1);
+        let mut cols = Vec::with_capacity(ancestor_count);
+        for (_, dir_path) in crumbs.into_iter().take(ancestor_count) {
+            let (s_by, s_ord) = self
+                .path_sorts
+                .get(&dir_path)
+                .copied()
+                .unwrap_or((SortBy::Name, SortOrder::Asc));
+            let entries = read_dir_entries(&dir_path, show_hidden, "", s_by, s_ord)
+                .unwrap_or_default();
+            cols.push((dir_path, entries));
+        }
+        self.tabs[self.active_tab].ancestor_columns = cols;
+    }
+
+    fn refresh_all(&mut self) {
+        self.drives = fs_ops::list_drives();
+        self.folder_sizes.clear();
+        self.folder_size_requested.clear();
+        self.reload_active_tab();
+    }
+
+    fn select_entry(&mut self, entry: &FileEntry, modifiers: egui::Modifiers) {
+        let tab = &mut self.tabs[self.active_tab];
+        if modifiers.ctrl || modifiers.command {
+            if tab.selected.contains(&entry.path) {
+                tab.selected.remove(&entry.path);
+            } else {
+                tab.selected.insert(entry.path.clone());
+            }
+            tab.last_clicked = Some(entry.path.clone());
+        } else if modifiers.shift {
+            if let Some(anchor) = &tab.last_clicked {
+                let start = tab.entries.iter().position(|e| &e.path == anchor);
+                let end = tab.entries.iter().position(|e| e.path == entry.path);
+                if let (Some(s), Some(e)) = (start, end) {
+                    let (lo, hi) = if s <= e { (s, e) } else { (e, s) };
+                    tab.selected.clear();
+                    for item in &tab.entries[lo..=hi] {
+                        tab.selected.insert(item.path.clone());
+                    }
+                }
+            } else {
+                tab.selected.clear();
+                tab.selected.insert(entry.path.clone());
+                tab.last_clicked = Some(entry.path.clone());
+            }
+        } else {
+            tab.selected.clear();
+            tab.selected.insert(entry.path.clone());
+            tab.last_clicked = Some(entry.path.clone());
+        }
+    }
+
+    fn current_selection_or(&self, fallback: &Path) -> Vec<PathBuf> {
+        let tab = self.tab();
+        if tab.selected.contains(fallback) && !tab.selected.is_empty() {
+            tab.selected.iter().cloned().collect()
+        } else {
+            vec![fallback.to_path_buf()]
+        }
+    }
+
+    fn handle_action(&mut self, ctx: &egui::Context, action: PendingAction) {
+        match action {
+            PendingAction::Navigate(p) => self.navigate_to(p),
+            PendingAction::Open(p) => {
+                if p.is_dir() {
+                    self.navigate_to(p);
+                } else if let Err(e) = fs_ops::open_item(&p) {
+                    self.set_status(e, true);
+                }
+            }
+            PendingAction::OpenInNewTab(p) => {
+                if p.is_dir() {
+                    self.new_tab(p, false);
+                }
+            }
+            PendingAction::Copy(paths) => {
+                if !paths.is_empty() {
+                    let count = paths.len();
+                    self.clipboard = Some(FileClipboard {
+                        op: ClipboardOp::Copy,
+                        paths,
+                    });
+                    self.set_status(format!("Copied {count} item(s)"), false);
+                }
+            }
+            PendingAction::Cut(paths) => {
+                if !paths.is_empty() {
+                    let count = paths.len();
+                    self.clipboard = Some(FileClipboard {
+                        op: ClipboardOp::Cut,
+                        paths,
+                    });
+                    self.set_status(format!("Cut {count} item(s)"), false);
+                }
+            }
+            PendingAction::Paste(dest_dir) => {
+                if let Some(clip) = self.clipboard.clone() {
+                    let res = match clip.op {
+                        ClipboardOp::Copy => fs_ops::copy_items(&clip.paths, &dest_dir),
+                        ClipboardOp::Cut => fs_ops::move_items(&clip.paths, &dest_dir),
+                    };
+                    match res {
+                        Ok(n) => {
+                            if clip.op == ClipboardOp::Cut {
+                                self.clipboard = None;
+                            }
+                            self.reload_active_tab();
+                            self.set_status(format!("Pasted {n} item(s)"), false);
+                        }
+                        Err(e) => self.set_status(e, true),
+                    }
+                }
+            }
+            PendingAction::StartRename(target) => {
+                let name = target
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                self.modal = Some(ActiveModal::Rename {
+                    target,
+                    input: name,
+                });
+            }
+            PendingAction::StartNewFolder => {
+                self.modal = Some(ActiveModal::NewFolder {
+                    input: "New Folder".to_string(),
+                });
+            }
+            PendingAction::StartNewFile => {
+                self.modal = Some(ActiveModal::NewFile {
+                    input: "new_file.txt".to_string(),
+                });
+            }
+            PendingAction::RequestTrash(targets) => {
+                if !targets.is_empty() {
+                    self.modal = Some(ActiveModal::ConfirmTrash { targets });
+                }
+            }
+            PendingAction::CopyPath(p) => {
+                ctx.copy_text(p.to_string_lossy().to_string());
+                self.set_status("Copied path to clipboard", false);
+            }
+            PendingAction::MoveTo(sources, dest_dir) => {
+                let filtered: Vec<PathBuf> = sources
+                    .into_iter()
+                    .filter(|s| s != &dest_dir && s.parent() != Some(dest_dir.as_path()))
+                    .collect();
+                if !filtered.is_empty() {
+                    match fs_ops::move_items(&filtered, &dest_dir) {
+                        Ok(n) => {
+                            self.tabs[self.active_tab].selected.clear();
+                            self.reload_active_tab();
+                            self.set_status(
+                                format!("Moved {n} item(s) to {}", dest_dir.display()),
+                                false,
+                            );
+                        }
+                        Err(e) => self.set_status(e, true),
+                    }
+                }
+            }
+            PendingAction::CopyTo(sources, dest_dir) => {
+                if !sources.is_empty() {
+                    match fs_ops::copy_items(&sources, &dest_dir) {
+                        Ok(n) => {
+                            self.reload_active_tab();
+                            self.set_status(
+                                format!("Copied {n} item(s) to {}", dest_dir.display()),
+                                false,
+                            );
+                        }
+                        Err(e) => self.set_status(e, true),
+                    }
+                }
+            }
+            PendingAction::Refresh => self.refresh_all(),
+        }
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context, actions: &mut Vec<PendingAction>) {
+        if self.modal.is_some() || self.editing_path {
+            return;
+        }
+        let typing_in_text = ctx.egui_wants_keyboard_input();
+
+        let mut new_tab_dir = None;
+        let mut close_active = false;
+        let mut cycle_tab = 0isize;
+        let mut filter_modified = false;
+
+        ctx.input(|i| {
+            let ctrl = i.modifiers.ctrl || i.modifiers.command;
+
+            if i.key_pressed(egui::Key::F5) {
+                actions.push(PendingAction::Refresh);
+            }
+            if ctrl && i.key_pressed(egui::Key::T) {
+                new_tab_dir = Some(default_user_dir());
+            }
+            if ctrl && i.key_pressed(egui::Key::W) {
+                close_active = true;
+            }
+            if ctrl && i.key_pressed(egui::Key::Tab) {
+                cycle_tab = if i.modifiers.shift { -1 } else { 1 };
+            }
+            if ctrl && i.key_pressed(egui::Key::F) {
+                self.focus_filter = true;
+            }
+            if ctrl && i.key_pressed(egui::Key::L) {
+                self.editing_path = true;
+                self.path_input = self.tab().current_path.to_string_lossy().to_string();
+            }
+            if ctrl && i.key_pressed(egui::Key::H) {
+                self.show_hidden = !self.show_hidden;
+                actions.push(PendingAction::Refresh);
+            }
+            if ctrl && i.modifiers.shift && i.key_pressed(egui::Key::N) {
+                actions.push(PendingAction::StartNewFolder);
+            }
+
+            if typing_in_text {
+                return;
+            }
+
+            // Type-to-filter directly in the active panel (when no text box has focus).
+            if !ctrl && !i.modifiers.alt {
+                let mut typed = String::new();
+                for ev in &i.events {
+                    if let egui::Event::Text(t) = ev {
+                        for ch in t.chars() {
+                            if !ch.is_control() {
+                                typed.push(ch);
+                            }
+                        }
+                    }
+                }
+                if !typed.is_empty() {
+                    let tab = &mut self.tabs[self.active_tab];
+                    tab.recursive_search = false;
+                    tab.filter.push_str(&typed);
+                    filter_modified = true;
+                }
+            }
+
+            if i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft) {
+                self.go_back();
+            }
+            if i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight) {
+                self.go_forward();
+            }
+            if i.key_pressed(egui::Key::Escape) && !self.tab().filter.is_empty() {
+                let tab = &mut self.tabs[self.active_tab];
+                tab.filter.clear();
+                tab.recursive_search = false;
+                filter_modified = true;
+            }
+            if i.key_pressed(egui::Key::Backspace) {
+                if !self.tab().filter.is_empty() {
+                    let tab = &mut self.tabs[self.active_tab];
+                    tab.filter.pop();
+                    if tab.filter.trim().is_empty() {
+                        tab.recursive_search = false;
+                    }
+                    filter_modified = true;
+                } else {
+                    self.go_up();
+                }
+            }
+            if ctrl && i.key_pressed(egui::Key::C) && !self.tab().selected.is_empty() {
+                actions.push(PendingAction::Copy(
+                    self.tab().selected.iter().cloned().collect(),
+                ));
+            }
+            if ctrl && i.key_pressed(egui::Key::X) && !self.tab().selected.is_empty() {
+                actions.push(PendingAction::Cut(
+                    self.tab().selected.iter().cloned().collect(),
+                ));
+            }
+            if ctrl && i.key_pressed(egui::Key::V) && self.clipboard.is_some() {
+                actions.push(PendingAction::Paste(self.tab().current_path.clone()));
+            }
+            if !i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft) {
+                self.go_up();
+            }
+            if !i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight) {
+                let target_dir = if self.tab().selected.len() == 1 {
+                    self.tab()
+                        .selected
+                        .iter()
+                        .next()
+                        .filter(|p| p.is_dir())
+                        .cloned()
+                } else {
+                    self.tab()
+                        .entries
+                        .iter()
+                        .find(|e| e.is_dir)
+                        .map(|e| e.path.clone())
+                };
+                if let Some(dir) = target_dir {
+                    self.enter_dir_select_first(dir);
+                }
+            }
+            if !i.modifiers.alt && i.key_pressed(egui::Key::ArrowDown) {
+                let tab = &mut self.tabs[self.active_tab];
+                if !tab.entries.is_empty() {
+                    let cur_idx = tab
+                        .last_clicked
+                        .as_ref()
+                        .and_then(|p| tab.entries.iter().position(|e| &e.path == p))
+                        .or_else(|| {
+                            tab.entries
+                                .iter()
+                                .position(|e| tab.selected.contains(&e.path))
+                        });
+                    let next_idx = match cur_idx {
+                        Some(idx) => (idx + 1).min(tab.entries.len() - 1),
+                        None => 0,
+                    };
+                    let path = tab.entries[next_idx].path.clone();
+                    tab.selected.clear();
+                    tab.selected.insert(path.clone());
+                    tab.last_clicked = Some(path);
+                    self.scroll_to_selected = true;
+                }
+            }
+            if !i.modifiers.alt && i.key_pressed(egui::Key::ArrowUp) {
+                let tab = &mut self.tabs[self.active_tab];
+                if !tab.entries.is_empty() {
+                    let cur_idx = tab
+                        .last_clicked
+                        .as_ref()
+                        .and_then(|p| tab.entries.iter().position(|e| &e.path == p))
+                        .or_else(|| {
+                            tab.entries
+                                .iter()
+                                .position(|e| tab.selected.contains(&e.path))
+                        });
+                    let next_idx = match cur_idx {
+                        Some(idx) => idx.saturating_sub(1),
+                        None => 0,
+                    };
+                    let path = tab.entries[next_idx].path.clone();
+                    tab.selected.clear();
+                    tab.selected.insert(path.clone());
+                    tab.last_clicked = Some(path);
+                    self.scroll_to_selected = true;
+                }
+            }
+            if i.key_pressed(egui::Key::F2) && self.tab().selected.len() == 1 {
+                if let Some(p) = self.tab().selected.iter().next().cloned() {
+                    actions.push(PendingAction::StartRename(p));
+                }
+            }
+            if i.key_pressed(egui::Key::Delete) && !self.tab().selected.is_empty() {
+                actions.push(PendingAction::RequestTrash(
+                    self.tab().selected.iter().cloned().collect(),
+                ));
+            }
+            if i.key_pressed(egui::Key::Enter) {
+                if self.tab().selected.len() == 1 {
+                    if let Some(p) = self.tab().selected.iter().next().cloned() {
+                        actions.push(PendingAction::Open(p));
+                    }
+                } else if !self.tab().filter.is_empty() {
+                    if let Some(first) = self.tab().entries.first() {
+                        actions.push(PendingAction::Open(first.path.clone()));
+                    }
+                }
+            }
+            if ctrl && i.key_pressed(egui::Key::A) {
+                let tab = &mut self.tabs[self.active_tab];
+                tab.selected.clear();
+                for e in &tab.entries {
+                    tab.selected.insert(e.path.clone());
+                }
+            }
+        });
+
+        if filter_modified {
+            self.reload_active_tab();
+        }
+        if let Some(dir) = new_tab_dir {
+            self.new_tab(dir, false);
+        }
+        if close_active {
+            self.close_tab(self.active_tab);
+        }
+        if cycle_tab != 0 && self.tabs.len() > 1 {
+            let len = self.tabs.len() as isize;
+            let next = ((self.active_tab as isize + cycle_tab).rem_euclid(len)) as usize;
+            self.switch_to_tab(next);
+        }
+    }
+
+    fn show_drives_card(&self, ui: &mut egui::Ui, actions: &mut Vec<PendingAction>) {
+        let cur_path = &self.tab().current_path;
+        egui::Frame::NONE
+            .fill(BG_SURFACE)
+            .stroke(egui::Stroke::new(1.0, OUTLINE_SUBTLE))
+            .corner_radius(6.0)
+            .inner_margin(egui::Margin::same(5))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+
+                for drive in &self.drives {
+                    let is_active = cur_path.starts_with(&drive.root);
+                    let row_id = ui.scope_id().with(("card_drive", drive.letter));
+                    let is_hovered = ui.ctx().read_response(row_id).is_some_and(|r| r.hovered());
+
+                    let bg = if is_active {
+                        CHROME_SELECTED_BG
+                    } else if is_hovered {
+                        BG_HOVER
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    };
+
+                    let title = if drive.volume_name.is_empty() {
+                        format!("{} {}:", drive.kind.icon(), drive.letter)
+                    } else {
+                        format!("{} {}: {}", drive.kind.icon(), drive.letter, drive.volume_name)
+                    };
+                    let space_str = if drive.total_bytes > 0 {
+                        format_drive_free_gb(drive.free_bytes)
+                    } else {
+                        String::new()
+                    };
+                    let tooltip = if drive.total_bytes > 0 {
+                        format!(
+                            "{} — {} free",
+                            drive.label,
+                            format_drive_free_total_gb(drive.free_bytes, drive.total_bytes)
+                        )
+                    } else {
+                        drive.label.clone()
+                    };
+
+                    let card_row = egui::Frame::NONE
+                        .fill(bg)
+                        .corner_radius(4.0)
+                        .inner_margin(egui::Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                let mut left_rt = egui::RichText::new(title).size(11.5);
+                                if is_active {
+                                    left_rt = left_rt.color(CHROME_SELECTED_FG);
+                                }
+                                ui.add(egui::Label::new(left_rt).truncate());
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let mut right_rt =
+                                            egui::RichText::new(space_str).size(11.0);
+                                        if is_active {
+                                            right_rt = right_rt.color(CHROME_SELECTED_FG);
+                                        } else {
+                                            right_rt = right_rt.color(TEXT_SECONDARY);
+                                        }
+                                        ui.label(right_rt);
+                                    },
+                                );
+                            });
+                        });
+
+                    if drive.total_bytes > 0 {
+                        let used = drive.total_bytes.saturating_sub(drive.free_bytes);
+                        let frac = (used as f32 / drive.total_bytes as f32).clamp(0.0, 1.0);
+                        let r = card_row.response.rect;
+                        let mut fill_rect = r;
+                        fill_rect.set_width(r.width() * frac);
+                        let fill_color = if is_active {
+                            egui::Color32::from_rgba_unmultiplied(138, 180, 248, 55)
+                        } else {
+                            egui::Color32::from_rgba_unmultiplied(138, 180, 248, 30)
+                        };
+                        ui.painter().rect_filled(fill_rect, 4.0, fill_color);
+                    }
+
+                    let resp = ui
+                        .interact(card_row.response.rect, row_id, egui::Sense::click())
+                        .on_hover_text(tooltip);
+                    if resp.clicked() {
+                        actions.push(PendingAction::Navigate(drive.root.clone()));
+                    }
+                    if resp.middle_clicked() {
+                        actions.push(PendingAction::OpenInNewTab(drive.root.clone()));
+                    }
+                    ui.add_space(1.0);
+                }
+            });
+    }
+
+    fn show_vertical_tabs(
+        &mut self,
+        ui: &mut egui::Ui,
+        drop_target: &mut Option<PathBuf>,
+        actions: &mut Vec<PendingAction>,
+    ) {
+        self.show_drives_card(ui, actions);
+        ui.add_space(6.0);
+
+        let mut enter_first_match = false;
+        ui.horizontal(|ui| {
+            let clear_w = if self.tab_search.is_empty() { 0.0 } else { 20.0 };
+            let edit_w = (ui.available_width() - clear_w).max(60.0);
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut self.tab_search)
+                    .hint_text("Search tabs...")
+                    .desired_width(edit_w),
+            );
+            if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                enter_first_match = true;
+            }
+            if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.tab_search.clear();
+            }
+            if !self.tab_search.is_empty() && ui.small_button("×").clicked() {
+                self.tab_search.clear();
+            }
+        });
+        ui.add_space(2.0);
+        ui.separator();
+        ui.add_space(2.0);
+
+        let tab_query = self.tab_search.clone();
+        let tab_matches = |tab: &TabState| -> bool {
+            if tab_query.trim().is_empty() {
+                return true;
+            }
+            let title = tab.title();
+            fuzzy_match(&tab_query, &title).is_some()
+                || fuzzy_match(&tab_query, &tab.current_path.to_string_lossy()).is_some()
+        };
+
+        if enter_first_match {
+            if let Some(first_idx) = self.tabs.iter().position(&tab_matches) {
+                self.switch_to_tab(first_idx);
+            }
+        }
+
+        let mut switch_idx: Option<usize> = None;
+        let mut close_idx: Option<usize> = None;
+        let mut pin_idx: Option<usize> = None;
+        let mut close_others_idx: Option<usize> = None;
+
+        let total_tabs = self.tabs.len();
+        let pinned_idx = self.tabs.iter().position(|t| t.pinned);
+
+        let drag_payload_ref = &self.drag_payload;
+        let draw_tab = |ui: &mut egui::Ui,
+                        idx: usize,
+                        tab: &TabState,
+                        switch_idx: &mut Option<usize>,
+                        close_idx: &mut Option<usize>,
+                        pin_idx: &mut Option<usize>,
+                        close_others_idx: &mut Option<usize>,
+                        drop_target: &mut Option<PathBuf>| {
+            let is_active = idx == self.active_tab;
+            let title = tab.title();
+            let tab_id = ui.scope_id().with(("vtab", tab.id));
+            let is_hovered = ui.ctx().read_response(tab_id).is_some_and(|r| r.hovered());
+
+            let bg = if is_active {
+                BG_HOVER
+            } else if is_hovered {
+                egui::Color32::from_rgb(42, 44, 48)
+            } else {
+                egui::Color32::TRANSPARENT
+            };
+
+            let stroke = if tab.pinned {
+                egui::Stroke::new(
+                    1.0,
+                    if is_active {
+                        ACCENT_BLUE
+                    } else {
+                        OUTLINE_SUBTLE
+                    },
+                )
+            } else {
+                egui::Stroke::NONE
+            };
+
+            let frame_resp = egui::Frame::NONE
+                .fill(bg)
+                .stroke(stroke)
+                .corner_radius(if tab.pinned { 8.0 } else { 6.0 })
+                .inner_margin(egui::Margin::symmetric(6, if tab.pinned { 5 } else { 3 }))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if tab.pinned {
+                        let base_color = if is_active {
+                            TEXT_PRIMARY
+                        } else {
+                            egui::Color32::from_rgb(200, 203, 208)
+                        };
+                        let name_job = highlighted_name_job(
+                            "📁",
+                            &title,
+                            &tab_query,
+                            base_color,
+                            is_active,
+                        );
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(ui.available_width(), 18.0),
+                            egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                            |ui| {
+                                ui.add(egui::Label::new(name_job).truncate());
+                            },
+                        );
+                    } else {
+                        ui.horizontal(|ui| {
+                            let base_color = if is_active {
+                                TEXT_PRIMARY
+                            } else {
+                                egui::Color32::from_rgb(200, 203, 208)
+                            };
+                            let name_job = highlighted_name_job(
+                                "📁",
+                                &title,
+                                &tab_query,
+                                base_color,
+                                is_active,
+                            );
+
+                            let show_close = is_active || is_hovered;
+                            let label_w = (ui.available_width() - 18.0).max(40.0);
+
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(label_w, 16.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.set_min_width(label_w);
+                                    ui.set_max_width(label_w);
+                                    ui.add(egui::Label::new(name_job).truncate());
+                                },
+                            );
+
+                            if show_close {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new("×")
+                                                        .size(13.0)
+                                                        .color(TEXT_SECONDARY),
+                                                )
+                                                .frame(false),
+                                            )
+                                            .on_hover_text("Close Tab (Ctrl+W)")
+                                            .clicked()
+                                        {
+                                            *close_idx = Some(idx);
+                                        }
+                                    },
+                                );
+                            }
+                        });
+                    }
+                })
+                .response;
+
+            let tab_resp = ui.interact(frame_resp.rect, tab_id, egui::Sense::click());
+            if tab_resp.clicked() {
+                *switch_idx = Some(idx);
+            }
+            if tab_resp.middle_clicked() && !tab.pinned {
+                *close_idx = Some(idx);
+            }
+            tab_resp.context_menu(|ui| {
+                let pin_label = if tab.pinned { "Unpin Tab" } else { "Pin Tab" };
+                if ui.button(pin_label).clicked() {
+                    *pin_idx = Some(idx);
+                    ui.close();
+                }
+                ui.separator();
+                if !tab.pinned && ui.button("Close Tab").clicked() {
+                    *close_idx = Some(idx);
+                    ui.close();
+                }
+                if total_tabs > 1 && ui.button("Close Other Tabs").clicked() {
+                    *close_others_idx = Some(idx);
+                    ui.close();
+                }
+            });
+
+            let is_drop_hover = drag_payload_ref.is_some()
+                && tab_resp.hovered()
+                && !drag_payload_ref
+                    .as_ref()
+                    .is_some_and(|srcs| srcs.contains(&tab.current_path));
+            if is_drop_hover {
+                ui.painter().rect_stroke(
+                    tab_resp.rect,
+                    10.0,
+                    egui::Stroke::new(2.0, egui::Color32::WHITE),
+                    egui::StrokeKind::Inside,
+                );
+                *drop_target = Some(tab.current_path.clone());
+            }
+        };
+
+        if let Some(p_idx) = pinned_idx {
+            let avail_h = ui.available_height();
+            let max_pin_h = (avail_h - 80.0).max(24.0);
+            self.pinned_height = self.pinned_height.clamp(24.0, max_pin_h);
+
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), self.pinned_height),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    draw_tab(
+                        ui,
+                        p_idx,
+                        &self.tabs[p_idx],
+                        &mut switch_idx,
+                        &mut close_idx,
+                        &mut pin_idx,
+                        &mut close_others_idx,
+                        drop_target,
+                    );
+                },
+            );
+
+            // Draggable horizontal splitter between pinned section and regular tabs
+            let (split_rect, split_resp) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width(), 4.0),
+                egui::Sense::drag(),
+            );
+            let split_active = split_resp.hovered() || split_resp.dragged();
+            if split_active {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+            }
+            let line_y = split_rect.center().y;
+            let line_color = if split_active {
+                ACCENT_BLUE
+            } else {
+                egui::Color32::from_rgb(55, 58, 65)
+            };
+            ui.painter().line_segment(
+                [
+                    egui::pos2(split_rect.left(), line_y),
+                    egui::pos2(split_rect.right(), line_y),
+                ],
+                egui::Stroke::new(if split_active { 2.0 } else { 1.0 }, line_color),
+            );
+            if split_resp.dragged() {
+                self.pinned_height =
+                    (self.pinned_height + split_resp.drag_delta().y).clamp(24.0, max_pin_h);
+            }
+            if split_resp.drag_stopped() {
+                self.save_session();
+            }
+        }
+
+        let mut open_new_tab = false;
+        egui::ScrollArea::vertical()
+            .id_salt("vertical_tabs_scroll")
+            .animated(false)
+            .show(ui, |ui| {
+                for (idx, tab) in self.tabs.iter().enumerate() {
+                    if tab.pinned || !tab_matches(tab) {
+                        continue;
+                    }
+                    draw_tab(
+                        ui,
+                        idx,
+                        tab,
+                        &mut switch_idx,
+                        &mut close_idx,
+                        &mut pin_idx,
+                        &mut close_others_idx,
+                        drop_target,
+                    );
+                    ui.add_space(1.0);
+                }
+
+                ui.add_space(3.0);
+                let btn_w = ui.available_width();
+                let btn_id = ui.scope_id().with("chrome_new_tab_btn");
+                let is_hovered = ui.ctx().read_response(btn_id).is_some_and(|r| r.hovered());
+                let fill = if is_hovered {
+                    egui::Color32::from_rgb(58, 62, 70)
+                } else {
+                    egui::Color32::from_rgb(44, 47, 53)
+                };
+                let frame_out = egui::Frame::NONE
+                    .fill(fill)
+                    .corner_radius(7.0)
+                    .inner_margin(egui::Margin::symmetric(0, 2))
+                    .show(ui, |ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(btn_w, 18.0),
+                            egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                            |ui| {
+                                ui.label(
+                                    egui::RichText::new("+")
+                                        .size(14.0)
+                                        .color(TEXT_PRIMARY),
+                                );
+                            },
+                        );
+                    });
+                let new_tab_resp = ui
+                    .interact(frame_out.response.rect, btn_id, egui::Sense::click())
+                    .on_hover_text("New Tab (Ctrl+T)");
+                if new_tab_resp.clicked() {
+                    open_new_tab = true;
+                }
+            });
+
+        if open_new_tab {
+            self.new_tab(default_user_dir(), false);
+        }
+
+        if let Some(idx) = switch_idx {
+            self.switch_to_tab(idx);
+        }
+        if let Some(idx) = pin_idx {
+            self.toggle_pin_tab(idx);
+        }
+        if let Some(idx) = close_idx {
+            self.close_tab(idx);
+        }
+        if let Some(idx) = close_others_idx {
+            self.close_other_tabs(idx);
+        }
+    }
+
+    fn draw_blue_divider(ui: &mut egui::Ui, div_xs: &mut Vec<f32>) {
+        let (rect, _) = ui.allocate_exact_size(
+            egui::vec2(1.0, ui.available_height()),
+            egui::Sense::hover(),
+        );
+        ui.painter().rect_filled(rect, 0.0, ACCENT_BLUE);
+        div_xs.push(rect.center().x);
+    }
+
+    fn draw_path_gate_bridge(ui: &egui::Ui, row_rect: egui::Rect, div_x: f32) {
+        let left = row_rect.right() - 3.0;
+        let right = div_x + 0.5;
+        if right <= left {
+            return;
+        }
+        let bridge_rect = egui::Rect::from_min_max(
+            egui::pos2(left, row_rect.top()),
+            egui::pos2(right, row_rect.bottom()),
+        );
+        let p = ui.painter();
+        p.rect_filled(bridge_rect, 0.0, CHROME_SELECTED_BG);
+        let stroke = egui::Stroke::new(1.5, ACCENT_BLUE);
+        p.line_segment(
+            [
+                egui::pos2(left, row_rect.top() + 0.75),
+                egui::pos2(right, row_rect.top() + 0.75),
+            ],
+            stroke,
+        );
+        p.line_segment(
+            [
+                egui::pos2(left, row_rect.bottom() - 0.75),
+                egui::pos2(right, row_rect.bottom() - 0.75),
+            ],
+            stroke,
+        );
+    }
+
+    fn draw_collapsed_strip(
+        ui: &mut egui::Ui,
+        title: &str,
+        tooltip: &str,
+    ) -> egui::Response {
+        let strip_w = 24.0;
+        let strip_h = ui.available_height();
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(strip_w, strip_h), egui::Sense::click());
+        let is_hovered = resp.hovered();
+        if is_hovered {
+            ui.painter().rect_filled(rect, 4.0, BG_HOVER);
+        }
+
+        let galley = ui.painter().layout_no_wrap(
+            title.to_string(),
+            egui::FontId::proportional(12.0),
+            if is_hovered { TEXT_PRIMARY } else { TEXT_SECONDARY },
+        );
+        // Rotate -90 deg so text reads bottom-to-top along the left strip
+        let text_pos = egui::pos2(
+            rect.center().x - galley.size().y * 0.5,
+            rect.top() + 12.0 + galley.size().x,
+        );
+        let mut shape = egui::epaint::TextShape::new(text_pos, galley, TEXT_SECONDARY);
+        shape.angle = -std::f32::consts::FRAC_PI_2;
+        ui.painter().add(shape);
+
+        resp.on_hover_text(tooltip)
+    }
+
+    fn show_this_pc_column(
+        &self,
+        ui: &mut egui::Ui,
+        col_w: f32,
+        collapsed: bool,
+        drop_target: &mut Option<PathBuf>,
+        gate_rects: &mut Vec<egui::Rect>,
+        actions: &mut Vec<PendingAction>,
+    ) {
+        if collapsed {
+            let cur_drive = self
+                .drives
+                .iter()
+                .find(|d| self.tab().current_path.starts_with(&d.root))
+                .map(|d| d.root.clone())
+                .or_else(|| self.drives.first().map(|d| d.root.clone()));
+            let resp = Self::draw_collapsed_strip(
+                ui,
+                "This PC",
+                "This PC (click to open drive root)",
+            );
+            if resp.clicked() {
+                if let Some(root) = cur_drive {
+                    actions.push(PendingAction::Navigate(root));
+                }
+            }
+            return;
+        }
+
+        ui.allocate_ui_with_layout(
+            egui::vec2(col_w, ui.available_height()),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), 22.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(egui::RichText::new("💻 This PC").strong().size(13.0));
+                    },
+                );
+                ui.separator();
+                ui.add_space(24.0);
+
+                let cur_path = &self.tab().current_path;
+                egui::ScrollArea::vertical()
+                    .id_salt("this_pc_scroll")
+                    .animated(false)
+                    .show(ui, |ui| {
+                        for (d_idx, drive) in self.drives.iter().enumerate() {
+                            let is_active = cur_path.starts_with(&drive.root);
+                            let free_str = if drive.total_bytes > 0 {
+                                format_drive_free_gb(drive.free_bytes)
+                            } else {
+                                String::new()
+                            };
+
+                            let row_id = ui.scope_id().with(("drive_row", drive.letter));
+                            let is_hovered = ui
+                                .ctx()
+                                .read_response(row_id)
+                                .is_some_and(|r| r.hovered());
+
+                            let row_bg = if is_active {
+                                CHROME_SELECTED_BG
+                            } else if is_hovered {
+                                BG_HOVER
+                            } else if d_idx % 2 == 1 {
+                                BG_ROW_ALT
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            };
+
+                            let row_w = ui.available_width();
+                            let frame_inner = egui::Frame::NONE
+                                .fill(row_bg)
+                                .stroke(if is_active {
+                                    egui::Stroke::new(1.5, ACCENT_BLUE)
+                                } else {
+                                    egui::Stroke::NONE
+                                })
+                                .corner_radius(if is_active {
+                                    egui::CornerRadius {
+                                        nw: 5,
+                                        ne: 0,
+                                        sw: 5,
+                                        se: 0,
+                                    }
+                                } else {
+                                    egui::CornerRadius::same(5)
+                                })
+                                .inner_margin(egui::Margin::symmetric(6, 2))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(row_w - 12.0);
+                                    ui.set_max_width(row_w - 12.0);
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(row_w - 12.0, 20.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            let mut label_text = egui::RichText::new(format!(
+                                                "{} {}:",
+                                                drive.kind.icon(),
+                                                drive.letter
+                                            ))
+                                            .size(12.5);
+                                            if is_active {
+                                                label_text =
+                                                    label_text.color(CHROME_SELECTED_FG);
+                                            }
+                                            ui.label(label_text);
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    let mut free_rt =
+                                                        egui::RichText::new(free_str).size(11.5);
+                                                    if is_active {
+                                                        free_rt =
+                                                            free_rt.color(CHROME_SELECTED_FG);
+                                                    } else {
+                                                        free_rt = free_rt.color(TEXT_SECONDARY);
+                                                    }
+                                                    ui.label(free_rt);
+                                                },
+                                            );
+                                        },
+                                    );
+                                });
+
+                            if drive.total_bytes > 0 {
+                                let used = drive.total_bytes.saturating_sub(drive.free_bytes);
+                                let frac = used as f32 / drive.total_bytes as f32;
+                                let r = frame_inner.response.rect;
+                                let bar_rect = egui::Rect::from_min_max(
+                                    egui::pos2(r.left() + 4.0, r.bottom() - 2.0),
+                                    egui::pos2(r.right() - 4.0, r.bottom()),
+                                );
+                                let fill_color = if is_active {
+                                    CHROME_SELECTED_FG
+                                } else {
+                                    ACCENT_BLUE
+                                };
+                                let mut fill_rect = bar_rect;
+                                fill_rect.set_width(bar_rect.width() * frac);
+                                ui.painter().rect_filled(fill_rect, 1.0, fill_color);
+                            }
+
+                            if is_active {
+                                gate_rects.push(frame_inner.response.rect);
+                            }
+                            let resp = ui
+                                .interact(frame_inner.response.rect, row_id, egui::Sense::click())
+                                .on_hover_text(&drive.label);
+
+                            if self.drag_payload.is_some() && resp.hovered() {
+                                ui.painter().rect_stroke(
+                                    frame_inner.response.rect,
+                                    2.0,
+                                    egui::Stroke::new(1.5, egui::Color32::WHITE),
+                                    egui::StrokeKind::Inside,
+                                );
+                                *drop_target = Some(drive.root.clone());
+                            }
+
+                            if resp.clicked() {
+                                actions.push(PendingAction::Navigate(drive.root.clone()));
+                            }
+                            if resp.middle_clicked() {
+                                actions.push(PendingAction::OpenInNewTab(drive.root.clone()));
+                            }
+                        }
+                    });
+            },
+        );
+    }
+
+    fn show_ancestor_columns(
+        &mut self,
+        ui: &mut egui::Ui,
+        col_widths: &[f32],
+        drop_target: &mut Option<PathBuf>,
+        gate_rects: &mut Vec<egui::Rect>,
+        div_xs: &mut Vec<f32>,
+        actions: &mut Vec<PendingAction>,
+    ) {
+        let cols = self.tab().ancestor_columns.clone();
+        if cols.is_empty() {
+            return;
+        }
+
+        let cur_path = self.tab().current_path.clone();
+        let next_targets: Vec<PathBuf> = (0..cols.len())
+            .map(|i| {
+                cols.get(i + 1)
+                    .map(|(p, _)| p.clone())
+                    .unwrap_or_else(|| cur_path.clone())
+            })
+            .collect();
+
+        for (idx, (dir_path, folders)) in cols.iter().enumerate() {
+            Self::draw_blue_divider(ui, div_xs);
+
+            let col_title = dir_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| dir_path.to_string_lossy().to_string());
+
+            let active_child = &next_targets[idx];
+            let width = col_widths.get(idx).copied().unwrap_or(158.0);
+
+            if width <= 30.0 {
+                let resp = Self::draw_collapsed_strip(
+                    ui,
+                    &col_title,
+                    &dir_path.to_string_lossy(),
+                );
+                if resp.clicked() {
+                    actions.push(PendingAction::Navigate(dir_path.clone()));
+                }
+                if self.drag_payload.is_some() && resp.hovered() {
+                    ui.painter().rect_stroke(
+                        resp.rect,
+                        2.0,
+                        egui::Stroke::new(1.5, egui::Color32::WHITE),
+                        egui::StrokeKind::Inside,
+                    );
+                    *drop_target = Some(dir_path.clone());
+                }
+                continue;
+            }
+
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, ui.available_height()),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+
+                    // Clicking empty space in an ancestor column navigates to that column's folder.
+                    let col_bg = ui.interact(
+                        ui.max_rect(),
+                        ui.scope_id().with(("ancestor_col_bg", idx)),
+                        egui::Sense::click(),
+                    );
+                    if col_bg.clicked() {
+                        actions.push(PendingAction::Navigate(dir_path.clone()));
+                    }
+
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), 22.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(&col_title).strong().size(13.0),
+                                    )
+                                    .frame(false),
+                                )
+                                .clicked()
+                            {
+                                actions.push(PendingAction::Navigate(dir_path.clone()));
+                            }
+                        },
+                    );
+                    ui.separator();
+                    ui.add_space(24.0);
+
+                    egui::ScrollArea::vertical()
+                        .id_salt(("ancestor_col", idx, dir_path))
+                        .animated(false)
+                        .show(ui, |ui| {
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                            let row_w = (ui.available_width() - 2.0).max(60.0);
+                            for (f_idx, item) in folders.iter().enumerate() {
+                                let is_in_chain = item.is_dir && &item.path == active_child;
+                                let row_id =
+                                    ui.scope_id().with(("ancestor_row", idx, f_idx));
+                                let is_hovered = ui
+                                    .ctx()
+                                    .read_response(row_id)
+                                    .is_some_and(|r| r.hovered());
+
+                                let row_bg = if is_in_chain {
+                                    CHROME_SELECTED_BG
+                                } else if is_hovered {
+                                    BG_HOVER
+                                } else {
+                                    egui::Color32::TRANSPARENT
+                                };
+
+                                let base_color = if is_in_chain {
+                                    CHROME_SELECTED_FG
+                                } else if item.is_hidden {
+                                    TEXT_SECONDARY
+                                } else {
+                                    TEXT_PRIMARY
+                                };
+                                let name_job = highlighted_name_job(
+                                    entry_icon(item),
+                                    &item.name,
+                                    "",
+                                    base_color,
+                                    is_in_chain,
+                                );
+
+                                let frame_inner = egui::Frame::NONE
+                                    .fill(row_bg)
+                                    .stroke(if is_in_chain {
+                                        egui::Stroke::new(1.5, ACCENT_BLUE)
+                                    } else {
+                                        egui::Stroke::NONE
+                                    })
+                                    .corner_radius(if is_in_chain {
+                                        egui::CornerRadius {
+                                            nw: 6,
+                                            ne: 0,
+                                            sw: 6,
+                                            se: 0,
+                                        }
+                                    } else {
+                                        egui::CornerRadius::same(6)
+                                    })
+                                    .inner_margin(egui::Margin::symmetric(6, 3))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(row_w);
+                                        ui.set_max_width(row_w);
+                                        ui.add(egui::Label::new(name_job).truncate());
+                                    });
+
+                                if is_in_chain {
+                                    gate_rects.push(frame_inner.response.rect);
+                                }
+
+                                let resp = ui
+                                    .interact(
+                                        frame_inner.response.rect,
+                                        row_id,
+                                        egui::Sense::click(),
+                                    )
+                                    .on_hover_text(&item.name);
+
+                                let is_drop_hover = item.is_dir
+                                    && self.drag_payload.is_some()
+                                    && resp.hovered()
+                                    && !self
+                                        .drag_payload
+                                        .as_ref()
+                                        .is_some_and(|srcs| srcs.contains(&item.path));
+                                if is_drop_hover {
+                                    ui.painter().rect_stroke(
+                                        frame_inner.response.rect,
+                                        2.0,
+                                        egui::Stroke::new(1.5, egui::Color32::WHITE),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    *drop_target = Some(item.path.clone());
+                                }
+                                if resp.clicked() {
+                                    actions.push(PendingAction::Open(item.path.clone()));
+                                }
+                                if resp.middle_clicked() && item.is_dir {
+                                    actions.push(PendingAction::OpenInNewTab(item.path.clone()));
+                                }
+                                resp.context_menu(|ui| {
+                                    self.show_entry_context_menu(ui, item, actions);
+                                });
+                            }
+                        });
+                },
+            );
+        }
+    }
+
+    fn show_entry_context_menu(
+        &self,
+        ui: &mut egui::Ui,
+        entry: &FileEntry,
+        actions: &mut Vec<PendingAction>,
+    ) {
+        let targets = self.current_selection_or(&entry.path);
+        if ui.button("Open").clicked() {
+            actions.push(PendingAction::Open(entry.path.clone()));
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Copy (Ctrl+C)").clicked() {
+            actions.push(PendingAction::Copy(targets.clone()));
+            ui.close();
+        }
+        if ui.button("Cut (Ctrl+X)").clicked() {
+            actions.push(PendingAction::Cut(targets.clone()));
+            ui.close();
+        }
+        if entry.is_dir && self.clipboard.is_some() && ui.button("Paste into folder").clicked() {
+            actions.push(PendingAction::Paste(entry.path.clone()));
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Rename (F2)").clicked() {
+            actions.push(PendingAction::StartRename(entry.path.clone()));
+            ui.close();
+        }
+        if ui.button("Copy Path").clicked() {
+            actions.push(PendingAction::CopyPath(entry.path.clone()));
+            ui.close();
+        }
+        ui.separator();
+        if ui
+            .button(egui::RichText::new("Move to Recycle Bin (Del)").color(egui::Color32::LIGHT_RED))
+            .clicked()
+        {
+            actions.push(PendingAction::RequestTrash(targets));
+            ui.close();
+        }
+    }
+
+    fn show_active_details_pane(
+        &mut self,
+        ui: &mut egui::Ui,
+        _details_w: f32,
+        drop_target: &mut Option<PathBuf>,
+        div_xs: &mut Vec<f32>,
+        actions: &mut Vec<PendingAction>,
+    ) {
+        Self::draw_blue_divider(ui, div_xs);
+
+        let folder_title = self.tab().title();
+
+        let actual_details_w = (ui.available_width() - 8.0).max(220.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(actual_details_w, ui.available_height()),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                // Double-clicking empty space in the current folder panel goes up to the parent folder.
+                let details_bg = ui.interact(
+                    ui.max_rect(),
+                    ui.scope_id().with("details_bg_dblclick"),
+                    egui::Sense::click(),
+                );
+                if details_bg.double_clicked() {
+                    if let Some(parent) = self.tab().current_path.parent().map(|p| p.to_path_buf()) {
+                        actions.push(PendingAction::Navigate(parent));
+                    }
+                }
+
+                // Header: Folder name + compact filter
+                ui.horizontal(|ui| {
+                    let title_max_w = (actual_details_w - 190.0).max(80.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(title_max_w, 22.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_max_width(title_max_w);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&folder_title).strong().size(15.0),
+                                )
+                                .truncate(),
+                            );
+                        },
+                    );
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let filter_resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.tabs[self.active_tab].filter)
+                                .hint_text("Search... (Ctrl+F)")
+                                .desired_width(170.0),
+                        );
+                        if self.focus_filter {
+                            filter_resp.request_focus();
+                            self.focus_filter = false;
+                        }
+                        if filter_resp.changed() {
+                            let tab = &mut self.tabs[self.active_tab];
+                            tab.recursive_search = !tab.filter.trim().is_empty();
+                            self.reload_active_tab();
+                        }
+                    });
+                });
+
+                if self.editing_path {
+                    ui.horizontal(|ui| {
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.path_input)
+                                .desired_width(ui.available_width() - 45.0),
+                        );
+                        resp.request_focus();
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            actions.push(PendingAction::Navigate(PathBuf::from(
+                                self.path_input.trim(),
+                            )));
+                        } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            self.editing_path = false;
+                        }
+                        if ui.button("Go").clicked() {
+                            actions.push(PendingAction::Navigate(PathBuf::from(
+                                self.path_input.trim(),
+                            )));
+                        }
+                    });
+                }
+
+                ui.separator();
+
+                // Blue type-to-filter banner like OneCommander
+                if !self.tab().filter.is_empty() {
+                    let mut clear_filter = false;
+                    let query = self.tab().filter.clone();
+                    let label_prefix = if self.tab().recursive_search {
+                        "Search (subfolders):"
+                    } else {
+                        "Filter:"
+                    };
+                    egui::Frame::NONE
+                        .fill(CHROME_SELECTED_BG)
+                        .stroke(egui::Stroke::new(1.0, ACCENT_BLUE))
+                        .corner_radius(6.0)
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("{label_prefix} {query}"))
+                                        .size(12.5)
+                                        .color(CHROME_SELECTED_FG),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new("×")
+                                                        .size(13.0)
+                                                        .color(egui::Color32::WHITE),
+                                                )
+                                                .frame(false),
+                                            )
+                                            .on_hover_text("Clear filter (Esc)")
+                                            .clicked()
+                                        {
+                                            clear_filter = true;
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    if clear_filter {
+                        let tab = &mut self.tabs[self.active_tab];
+                        tab.filter.clear();
+                        tab.recursive_search = false;
+                        self.reload_active_tab();
+                    }
+                    ui.add_space(4.0);
+                }
+
+                // Column headers
+                let mut sort_changed = false;
+                let row_inner_w = (actual_details_w - 16.0).max(200.0);
+                let mod_w = 145.0;
+                let size_w = 80.0;
+                let spacing = ui.spacing().item_spacing.x * 3.0;
+                let max_name_w = (row_inner_w - mod_w - size_w - spacing - 8.0).max(140.0);
+                let name_w = self.name_col_width.clamp(140.0, max_name_w);
+
+                let mut save_col_width = false;
+                ui.horizontal(|ui| {
+                    ui.add_space(6.0);
+                    let mut sort_hdr = |ui: &mut egui::Ui,
+                                        label: &str,
+                                        col: SortBy,
+                                        width: f32,
+                                        right_align: bool| {
+                        let arrow = if self.sort_by == col {
+                            match self.sort_order {
+                                SortOrder::Asc => " ▲",
+                                SortOrder::Desc => " ▼",
+                            }
+                        } else {
+                            ""
+                        };
+                        let layout = if right_align {
+                            egui::Layout::right_to_left(egui::Align::Center)
+                        } else {
+                            egui::Layout::left_to_right(egui::Align::Center)
+                        };
+                        ui.allocate_ui_with_layout(egui::vec2(width, 20.0), layout, |ui| {
+                            ui.set_min_width(width);
+                            ui.set_max_width(width);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(format!("{label}{arrow}"))
+                                            .size(11.5)
+                                            .weak(),
+                                    )
+                                    .frame(false),
+                                )
+                                .clicked()
+                            {
+                                if self.sort_by == col {
+                                    self.sort_order = self.sort_order.toggle();
+                                } else {
+                                    self.sort_by = col;
+                                    self.sort_order = SortOrder::Asc;
+                                }
+                                sort_changed = true;
+                            }
+                        });
+                    };
+
+                    sort_hdr(ui, "Name", SortBy::Name, name_w, false);
+
+                    // Draggable divider between Name and Modified/Size
+                    let (div_rect, div_resp) = ui.allocate_exact_size(
+                        egui::vec2(6.0, 20.0),
+                        egui::Sense::drag(),
+                    );
+                    let div_active = div_resp.hovered() || div_resp.dragged();
+                    if div_active {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                    }
+                    let line_x = div_rect.center().x;
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(line_x, div_rect.top() + 3.0),
+                            egui::pos2(line_x, div_rect.bottom() - 3.0),
+                        ],
+                        egui::Stroke::new(
+                            if div_active { 2.0 } else { 1.0 },
+                            if div_active { ACCENT_BLUE } else { OUTLINE_SUBTLE },
+                        ),
+                    );
+                    if div_resp.dragged() {
+                        self.name_col_width =
+                            (self.name_col_width + div_resp.drag_delta().x).clamp(140.0, max_name_w);
+                    }
+                    if div_resp.drag_stopped() {
+                        save_col_width = true;
+                    }
+
+                    sort_hdr(ui, "Modified", SortBy::Modified, mod_w, false);
+                    sort_hdr(ui, "Size", SortBy::Size, size_w, true);
+                });
+
+                if save_col_width {
+                    self.save_session();
+                }
+
+                if sort_changed {
+                    let cur = self.tab().current_path.clone();
+                    self.path_sorts
+                        .insert(cur, (self.sort_by, self.sort_order));
+                    self.reload_active_tab();
+                    self.save_session();
+                }
+                ui.add_space(2.0);
+
+                // Rows
+                let entries = self.tab().entries.clone();
+                let selected_set = self.tab().selected.clone();
+                let active_filter = self.tab().filter.clone();
+                let mut row_rects: Vec<(PathBuf, egui::Rect)> = Vec::with_capacity(entries.len());
+                let mut any_row_interacted = false;
+
+                let scroll_out = egui::ScrollArea::vertical()
+                    .id_salt("details_rows_scroll")
+                    .animated(false)
+                    .show(ui, |ui| {
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                        for (row_idx, entry) in entries.iter().enumerate() {
+                            let is_selected = selected_set.contains(&entry.path);
+                            let icon = entry_icon(entry);
+                            let mod_str = entry
+                                .modified
+                                .map(|m| m.format("%Y-%m-%d  %I:%M %p").to_string())
+                                .unwrap_or_else(|| "—".to_string());
+                            let size_str = if entry.is_dir {
+                                self.folder_sizes
+                                    .get(&entry.path)
+                                    .map(|&s| format_size(s))
+                                    .unwrap_or_else(|| "...".to_string())
+                            } else {
+                                format_size(entry.size)
+                            };
+
+                            let row_id = ui.scope_id().with(("detail_row", row_idx));
+                            let is_hovered = ui
+                                .ctx()
+                                .read_response(row_id)
+                                .is_some_and(|r| r.hovered());
+
+                            let row_bg = if is_selected {
+                                CHROME_SELECTED_BG
+                            } else if is_hovered {
+                                BG_HOVER
+                            } else if row_idx % 2 == 1 {
+                                BG_ROW_ALT
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            };
+
+                            let base_color = if is_selected {
+                                CHROME_SELECTED_FG
+                            } else if entry.is_hidden {
+                                TEXT_SECONDARY
+                            } else {
+                                TEXT_PRIMARY
+                            };
+                            let name_job = highlighted_name_job(
+                                icon,
+                                &entry.name,
+                                &active_filter,
+                                base_color,
+                                is_selected,
+                            );
+
+                            let frame_inner = egui::Frame::NONE
+                                .fill(row_bg)
+                                .corner_radius(5.0)
+                                .inner_margin(egui::Margin::symmetric(6, 2))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(row_inner_w);
+                                    ui.set_max_width(row_inner_w);
+                                    ui.horizontal(|ui| {
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(name_w, 20.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.set_min_width(name_w);
+                                                ui.set_max_width(name_w);
+                                                ui.add(
+                                                    egui::Label::new(name_job).truncate(),
+                                                );
+                                            },
+                                        );
+                                        ui.add_space(6.0);
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(mod_w, 20.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.set_min_width(mod_w);
+                                                ui.set_max_width(mod_w);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(mod_str)
+                                                            .size(11.5)
+                                                            .weak(),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
+                                        );
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(size_w, 20.0),
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.set_min_width(size_w);
+                                                ui.set_max_width(size_w);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(size_str).size(11.5),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
+                                        );
+                                    });
+                                });
+
+                            let row_resp = ui.interact(
+                                frame_inner.response.rect,
+                                row_id,
+                                egui::Sense::click_and_drag(),
+                            );
+                            row_rects.push((entry.path.clone(), frame_inner.response.rect));
+
+                            if row_resp.drag_started_by(egui::PointerButton::Primary)
+                                && self.marquee_start.is_none()
+                            {
+                                any_row_interacted = true;
+                                let paths = if self.tab().selected.contains(&entry.path)
+                                    && !self.tab().selected.is_empty()
+                                {
+                                    self.tab().selected.iter().cloned().collect()
+                                } else {
+                                    let tab = &mut self.tabs[self.active_tab];
+                                    tab.selected.clear();
+                                    tab.selected.insert(entry.path.clone());
+                                    tab.last_clicked = Some(entry.path.clone());
+                                    vec![entry.path.clone()]
+                                };
+                                self.drag_payload = Some(paths);
+                            }
+
+                            if entry.is_dir
+                                && self.drag_payload.is_some()
+                                && row_resp.hovered()
+                                && !self
+                                    .drag_payload
+                                    .as_ref()
+                                    .is_some_and(|srcs| srcs.contains(&entry.path))
+                            {
+                                ui.painter().rect_stroke(
+                                    frame_inner.response.rect,
+                                    2.0,
+                                    egui::Stroke::new(1.5, egui::Color32::WHITE),
+                                    egui::StrokeKind::Inside,
+                                );
+                                *drop_target = Some(entry.path.clone());
+                            }
+
+                            if self.scroll_to_selected
+                                && self.tab().last_clicked.as_ref() == Some(&entry.path)
+                            {
+                                row_resp.scroll_to_me(None);
+                                self.scroll_to_selected = false;
+                            }
+
+                            if row_resp.clicked() {
+                                any_row_interacted = true;
+                                let mods = ui.input(|i| i.modifiers);
+                                if mods.ctrl || mods.command || mods.shift {
+                                    self.select_entry(entry, mods);
+                                } else {
+                                    actions.push(PendingAction::Open(entry.path.clone()));
+                                }
+                            }
+                            if row_resp.middle_clicked() && entry.is_dir {
+                                any_row_interacted = true;
+                                actions.push(PendingAction::OpenInNewTab(entry.path.clone()));
+                            }
+                            row_resp.context_menu(|ui| {
+                                self.show_entry_context_menu(ui, entry, actions);
+                            });
+                        }
+                    });
+
+                // Drag-select (marquee box): middle-drag anywhere in the list, or left-drag from empty space
+                let list_rect = scroll_out.inner_rect;
+                let (
+                    primary_pressed,
+                    middle_pressed,
+                    primary_down,
+                    middle_down,
+                    pointer_pos,
+                    mods_ctrl_shift,
+                ) = ui.input(|i| {
+                    (
+                        i.pointer.primary_pressed(),
+                        i.pointer.button_pressed(egui::PointerButton::Middle),
+                        i.pointer.primary_down(),
+                        i.pointer.button_down(egui::PointerButton::Middle),
+                        i.pointer.interact_pos(),
+                        i.modifiers.ctrl || i.modifiers.shift,
+                    )
+                });
+
+                if self.drag_payload.is_none() && pointer_pos.is_some_and(|p| list_rect.contains(p))
+                {
+                    if middle_pressed {
+                        self.marquee_start = pointer_pos;
+                        self.marquee_button = Some(egui::PointerButton::Middle);
+                    } else if primary_pressed && !any_row_interacted {
+                        let on_row = pointer_pos.is_some_and(|p| {
+                            row_rects.iter().any(|(_, r)| r.contains(p))
+                        });
+                        if !on_row {
+                            self.marquee_start = pointer_pos;
+                            self.marquee_button = Some(egui::PointerButton::Primary);
+                            if !mods_ctrl_shift {
+                                self.tabs[self.active_tab].selected.clear();
+                            }
+                        }
+                    }
+                }
+
+                let marquee_active = match self.marquee_button {
+                    Some(egui::PointerButton::Middle) => middle_down,
+                    Some(egui::PointerButton::Primary) => primary_down,
+                    _ => false,
+                };
+
+                if let (Some(start), Some(cur)) = (self.marquee_start, pointer_pos) {
+                    if marquee_active {
+                        let marquee = egui::Rect::from_two_pos(start, cur);
+                        if marquee.width() > 3.0 || marquee.height() > 3.0 {
+                            ui.painter().rect(
+                                marquee,
+                                2.0,
+                                egui::Color32::from_rgba_unmultiplied(138, 180, 248, 45),
+                                egui::Stroke::new(1.0, ACCENT_BLUE),
+                                egui::StrokeKind::Inside,
+                            );
+                            let tab = &mut self.tabs[self.active_tab];
+                            tab.selected.clear();
+                            for (p, r) in &row_rects {
+                                if r.intersects(marquee) {
+                                    tab.selected.insert(p.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                if !marquee_active {
+                    self.marquee_start = None;
+                    self.marquee_button = None;
+                }
+            },
+        );
+    }
+
+    fn show_modals(&mut self, ctx: &egui::Context) {
+        let Some(mut modal) = self.modal.take() else {
+            return;
+        };
+        let mut keep_open = true;
+        let cur_path = self.tab().current_path.clone();
+
+        match &mut modal {
+            ActiveModal::NewFolder { input } => {
+                egui::Window::new("New Folder")
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        ui.label("Folder name:");
+                        let resp = ui.text_edit_singleline(input);
+                        resp.request_focus();
+                        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+
+                        ui.horizontal(|ui| {
+                            if ui.button("Create").clicked() || enter {
+                                match fs_ops::create_folder(&cur_path, input) {
+                                    Ok(_) => {
+                                        self.reload_active_tab();
+                                        self.set_status(format!("Created folder '{input}'"), false);
+                                    }
+                                    Err(e) => self.set_status(e, true),
+                                }
+                                keep_open = false;
+                            }
+                            if ui.button("Cancel").clicked() || esc {
+                                keep_open = false;
+                            }
+                        });
+                    });
+            }
+            ActiveModal::NewFile { input } => {
+                egui::Window::new("New File")
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        ui.label("File name:");
+                        let resp = ui.text_edit_singleline(input);
+                        resp.request_focus();
+                        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+
+                        ui.horizontal(|ui| {
+                            if ui.button("Create").clicked() || enter {
+                                match fs_ops::create_file(&cur_path, input) {
+                                    Ok(_) => {
+                                        self.reload_active_tab();
+                                        self.set_status(format!("Created file '{input}'"), false);
+                                    }
+                                    Err(e) => self.set_status(e, true),
+                                }
+                                keep_open = false;
+                            }
+                            if ui.button("Cancel").clicked() || esc {
+                                keep_open = false;
+                            }
+                        });
+                    });
+            }
+            ActiveModal::Rename { target, input } => {
+                egui::Window::new("Rename")
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        ui.label("New name:");
+                        let resp = ui.text_edit_singleline(input);
+                        resp.request_focus();
+                        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+
+                        ui.horizontal(|ui| {
+                            if ui.button("Rename").clicked() || enter {
+                                match fs_ops::rename_item(target, input) {
+                                    Ok(new_path) => {
+                                        let tab = &mut self.tabs[self.active_tab];
+                                        tab.selected.clear();
+                                        tab.selected.insert(new_path);
+                                        self.reload_active_tab();
+                                        self.set_status(format!("Renamed to '{input}'"), false);
+                                    }
+                                    Err(e) => self.set_status(e, true),
+                                }
+                                keep_open = false;
+                            }
+                            if ui.button("Cancel").clicked() || esc {
+                                keep_open = false;
+                            }
+                        });
+                    });
+            }
+            ActiveModal::ConfirmTrash { targets } => {
+                egui::Window::new("Move to Recycle Bin")
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        ui.label(format!(
+                            "Move {} selected item(s) to the Windows Recycle Bin?",
+                            targets.len()
+                        ));
+                        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .button(
+                                    egui::RichText::new("Move to Recycle Bin")
+                                        .color(egui::Color32::LIGHT_RED),
+                                )
+                                .clicked()
+                            {
+                                match fs_ops::trash_items(targets) {
+                                    Ok(n) => {
+                                        let tab = &mut self.tabs[self.active_tab];
+                                        tab.selected.clear();
+                                        self.reload_active_tab();
+                                        self.set_status(
+                                            format!("Moved {n} item(s) to Recycle Bin"),
+                                            false,
+                                        );
+                                    }
+                                    Err(e) => self.set_status(e, true),
+                                }
+                                keep_open = false;
+                            }
+                            if ui.button("Cancel").clicked() || esc {
+                                keep_open = false;
+                            }
+                        });
+                    });
+            }
+        }
+
+        if keep_open {
+            self.modal = Some(modal);
+        }
+    }
+}
+
+impl eframe::App for FileManagerApp {
+    fn on_exit(&mut self) {
+        self.save_session();
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+
+        // Track user's window maximized / size / position preferences
+        ctx.input(|i| {
+            let vp = i.viewport();
+            if let Some(max) = vp.maximized {
+                self.window_prefs.maximized = max;
+            }
+            if !self.window_prefs.maximized {
+                if let Some(rect) = vp.inner_rect {
+                    self.window_prefs.size = [rect.width().max(820.0), rect.height().max(520.0)];
+                }
+                if let Some(outer) = vp.outer_rect {
+                    self.window_prefs.pos = Some([outer.min.x, outer.min.y]);
+                }
+            }
+        });
+
+        while let Ok((dir, sz)) = self.dir_size_rx.try_recv() {
+            self.folder_sizes.insert(dir, sz);
+        }
+        if self.folder_sizes.len() < self.folder_size_requested.len() {
+            ctx.request_repaint();
+        }
+
+        let mut completed_search = None;
+        if let Some(rx) = &self.search_rx {
+            while let Ok(msg) = rx.try_recv() {
+                completed_search = Some(msg);
+            }
+        }
+        if let Some((gen_id, tab_idx, entries)) = completed_search {
+            if gen_id == self.search_gen && tab_idx < self.tabs.len() {
+                let count = entries.len();
+                self.tabs[tab_idx].entries = entries;
+                self.search_in_flight = false;
+                self.set_status(format!("{count} matches (with subfolders)"), false);
+            }
+        }
+        if self.search_in_flight {
+            ctx.request_repaint();
+        }
+
+        let mut actions = Vec::new();
+        let mut drop_target: Option<PathBuf> = None;
+        self.handle_shortcuts(&ctx, &mut actions);
+
+        let tabs_panel_resp = egui::Panel::left("vertical_tabs")
+            .resizable(true)
+            .default_size(self.tabs_width)
+            .min_size(100.0)
+            .frame(egui::Frame::side_top_panel(ui.style()).fill(BG_TABS))
+            .show(ui, |ui| {
+                self.show_vertical_tabs(ui, &mut drop_target, &mut actions);
+            });
+        let new_tabs_w = tabs_panel_resp.response.rect.width();
+        if (new_tabs_w - self.tabs_width).abs() > 1.0 {
+            self.tabs_width = new_tabs_w.clamp(100.0, 420.0);
+            if !ui.input(|i| i.pointer.primary_down()) {
+                self.save_session();
+            }
+        }
+
+        egui::Panel::bottom("status_bar").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let status_color = if self.status_is_error {
+                    egui::Color32::LIGHT_RED
+                } else {
+                    ui.visuals().text_color()
+                };
+                ui.label(
+                    egui::RichText::new(&self.status_message)
+                        .size(11.5)
+                        .color(status_color),
+                );
+
+                let tab = self.tab();
+                if !tab.selected.is_empty() {
+                    ui.separator();
+                    let sel_size: u64 = tab
+                        .entries
+                        .iter()
+                        .filter(|e| tab.selected.contains(&e.path) && !e.is_dir)
+                        .map(|e| e.size)
+                        .sum();
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} selected ({})",
+                            tab.selected.len(),
+                            format_size(sel_size)
+                        ))
+                        .size(11.5),
+                    );
+                }
+
+                if let Some(clip) = &self.clipboard {
+                    ui.separator();
+                    let mode = match clip.op {
+                        ClipboardOp::Copy => "Copied",
+                        ClipboardOp::Cut => "Cut",
+                    };
+                    ui.label(
+                        egui::RichText::new(format!("{mode}: {} item(s)", clip.paths.len()))
+                            .size(11.5)
+                            .weak(),
+                    );
+                }
+            });
+        });
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::central_panel(ui.style()).fill(BG_DARK))
+            .show(ui, |ui| {
+                // Register background context menu BEFORE child widgets so children receive clicks first.
+                let bg_resp = ui.interact(
+                    ui.max_rect(),
+                    ui.scope_id().with("empty_bg_menu"),
+                    egui::Sense::click(),
+                );
+                let cur_path = self.tab().current_path.clone();
+                bg_resp.context_menu(|ui| {
+                    if self.clipboard.is_some() && ui.button("Paste here (Ctrl+V)").clicked() {
+                        actions.push(PendingAction::Paste(cur_path.clone()));
+                        ui.close();
+                    }
+                    if ui.button("New Folder").clicked() {
+                        actions.push(PendingAction::StartNewFolder);
+                        ui.close();
+                    }
+                    if ui.button("New File").clicked() {
+                        actions.push(PendingAction::StartNewFile);
+                        ui.close();
+                    }
+                    if ui.button("Refresh (F5)").clicked() {
+                        actions.push(PendingAction::Refresh);
+                        ui.close();
+                    }
+                });
+
+                let panel_w = ui.available_width();
+                let sp = ui.spacing().item_spacing.x;
+                let n = self.tab().ancestor_columns.len();
+
+                // Reserve generous space for the active folder panel; collapse oldest left columns to 24px strips.
+                let min_details_w = (panel_w * 0.44).max(520.0).min((panel_w - 80.0).max(260.0));
+                let left_budget = (panel_w - min_details_w - 1.0 - 2.0 * sp).max(40.0);
+
+                let base_w = 158.0f32;
+                let strip_w = 24.0f32;
+                let divider_cost = |count: usize| -> f32 {
+                    if count == 0 {
+                        0.0
+                    } else {
+                        (count as f32) * (1.0 + 2.0 * sp)
+                    }
+                };
+
+                let mut this_pc_collapsed = false;
+                let mut ancestor_collapsed = vec![false; n];
+                let mut expanded_count = 1 + n;
+
+                let calc_left_w = |pc_col: bool, anc_col: &[bool], exp_w: f32| -> f32 {
+                    let pc_w = if pc_col { strip_w } else { exp_w };
+                    let anc_w: f32 = anc_col
+                        .iter()
+                        .map(|&c| if c { strip_w } else { exp_w })
+                        .sum();
+                    pc_w + anc_w + divider_cost(anc_col.len())
+                };
+
+                // Collapse oldest columns (This PC first, then ancestor 0, 1, ...) until it fits
+                if calc_left_w(this_pc_collapsed, &ancestor_collapsed, base_w) > left_budget {
+                    this_pc_collapsed = true;
+                    expanded_count -= 1;
+                    for i in 0..n {
+                        if calc_left_w(this_pc_collapsed, &ancestor_collapsed, base_w)
+                            <= left_budget
+                        {
+                            break;
+                        }
+                        if expanded_count <= 1 {
+                            break;
+                        }
+                        ancestor_collapsed[i] = true;
+                        expanded_count -= 1;
+                    }
+                }
+
+                // If remaining expanded columns still exceed budget slightly, shrink them evenly (min 115px)
+                let fixed_w = (if this_pc_collapsed { strip_w } else { 0.0 })
+                    + ancestor_collapsed
+                        .iter()
+                        .filter(|&&c| c)
+                        .count() as f32
+                        * strip_w
+                    + divider_cost(n);
+                let exp_w = if expanded_count > 0 {
+                    ((left_budget - fixed_w) / expanded_count as f32)
+                        .clamp(115.0, base_w)
+                } else {
+                    base_w
+                };
+
+                let this_pc_w = if this_pc_collapsed { strip_w } else { exp_w };
+                let ancestor_widths: Vec<f32> = ancestor_collapsed
+                    .iter()
+                    .map(|&c| if c { strip_w } else { exp_w })
+                    .collect();
+
+                let actual_left_w = calc_left_w(this_pc_collapsed, &ancestor_collapsed, exp_w);
+                let details_w = (panel_w - actual_left_w - 1.0 - 2.0 * sp - 4.0).max(260.0);
+
+                let mut gate_rects: Vec<egui::Rect> = Vec::new();
+                let mut div_xs: Vec<f32> = Vec::new();
+                ui.horizontal_top(|ui| {
+                    self.show_this_pc_column(
+                        ui,
+                        this_pc_w,
+                        this_pc_collapsed,
+                        &mut drop_target,
+                        &mut gate_rects,
+                        &mut actions,
+                    );
+                    self.show_ancestor_columns(
+                        ui,
+                        &ancestor_widths,
+                        &mut drop_target,
+                        &mut gate_rects,
+                        &mut div_xs,
+                        &mut actions,
+                    );
+                    self.show_active_details_pane(
+                        ui,
+                        details_w,
+                        &mut drop_target,
+                        &mut div_xs,
+                        &mut actions,
+                    );
+                });
+                for rect in gate_rects {
+                    if let Some(&div_x) = div_xs.iter().find(|&&x| x > rect.right() - 2.0) {
+                        Self::draw_path_gate_bridge(ui, rect, div_x);
+                    }
+                }
+            });
+
+        // External files dropped from Windows Explorer
+        let external_dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
+        if !external_dropped.is_empty() {
+            actions.push(PendingAction::CopyTo(
+                external_dropped,
+                self.tab().current_path.clone(),
+            ));
+        }
+
+        // Internal drag-and-drop badge and drop completion
+        if let Some(payload) = &self.drag_payload {
+            let is_copy = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
+            if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
+                let verb = if is_copy { "Copy" } else { "Move" };
+                let text = format!("{verb} {} item(s)", payload.len());
+                let painter = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Tooltip,
+                    ui.scope_id().with("drag_badge"),
+                ));
+                let badge_pos = pos + egui::vec2(14.0, 14.0);
+                let galley = painter.layout_no_wrap(
+                    text,
+                    egui::FontId::proportional(12.0),
+                    egui::Color32::WHITE,
+                );
+                let rect = egui::Rect::from_min_size(
+                    badge_pos,
+                    galley.size() + egui::vec2(12.0, 6.0),
+                );
+                painter.rect_filled(rect, 6.0, CHROME_BLUE_STRONG);
+                painter.galley(badge_pos + egui::vec2(6.0, 3.0), galley, egui::Color32::WHITE);
+            }
+
+            if ctx.input(|i| i.pointer.any_released()) {
+                if let Some(dest) = drop_target {
+                    let paths = self.drag_payload.take().unwrap_or_default();
+                    if is_copy {
+                        actions.push(PendingAction::CopyTo(paths, dest));
+                    } else {
+                        actions.push(PendingAction::MoveTo(paths, dest));
+                    }
+                } else {
+                    self.drag_payload = None;
+                }
+            }
+        }
+
+        self.show_modals(&ctx);
+
+        for action in actions {
+            self.handle_action(&ctx, action);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_session_roundtrip() {
+        let dir_a = std::env::temp_dir();
+        let dir_b = std::env::current_dir().unwrap();
+        let session_path = dir_a.join("rustdir_session_test.txt");
+
+        let tabs = vec![
+            TabState::new(1, dir_a.clone(), true),
+            TabState::new(2, dir_b.clone(), false),
+        ];
+        let win = WindowPrefs {
+            maximized: false,
+            size: [1400.0, 900.0],
+            pos: Some([100.0, 80.0]),
+        };
+        let mut sorts = HashMap::new();
+        sorts.insert(dir_a.clone(), (SortBy::Modified, SortOrder::Desc));
+        save_session_to(&session_path, &tabs, 1, 210.0, 88.0, 360.0, &win, &sorts);
+
+        let loaded = load_session_from(&session_path).unwrap();
+        assert_eq!(loaded.active_tab, 1);
+        assert_eq!(loaded.tabs_width, 210.0);
+        assert_eq!(loaded.pinned_height, 88.0);
+        assert_eq!(loaded.name_col_width, 360.0);
+        assert!(!loaded.window.maximized);
+        assert_eq!(loaded.window.size, [1400.0, 900.0]);
+        assert_eq!(loaded.window.pos, Some([100.0, 80.0]));
+        assert_eq!(
+            loaded.path_sorts.get(&dir_a).copied(),
+            Some((SortBy::Modified, SortOrder::Desc))
+        );
+        assert_eq!(loaded.tabs.len(), 2);
+        assert!(loaded.tabs[0].pinned);
+        assert!(!loaded.tabs[1].pinned);
+        assert_eq!(loaded.tabs[0].current_path, dir_a);
+        assert_eq!(loaded.tabs[1].current_path, dir_b);
+
+        let _ = std::fs::remove_file(&session_path);
+    }
+}
