@@ -127,6 +127,7 @@ enum PendingAction {
     },
     CheckForUpdates,
     DownloadUpdate(UpdateInfo),
+    OpenRecycleBin,
     Refresh,
 }
 
@@ -1568,6 +1569,9 @@ impl FileManagerApp {
             }
             PendingAction::CheckForUpdates => {
                 self.start_update_check(ctx.clone(), true);
+            }
+            PendingAction::OpenRecycleBin => {
+                fs_ops::open_recycle_bin();
             }
             PendingAction::DownloadUpdate(info) => {
                 if self.update_download_rx.is_some() {
@@ -4360,6 +4364,18 @@ impl eframe::App for FileManagerApp {
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button(
+                            egui::RichText::new("🗑 Recycle Bin")
+                                .size(11.0)
+                                .color(TEXT_SECONDARY),
+                        )
+                        .on_hover_text("Open Windows Recycle Bin")
+                        .clicked()
+                    {
+                        actions.push(PendingAction::OpenRecycleBin);
+                    }
+                    ui.separator();
                     if self.update_download_rx.is_some() {
                         ui.label(
                             egui::RichText::new("Downloading...")
@@ -4386,9 +4402,12 @@ impl eframe::App for FileManagerApp {
                         );
                     } else if ui
                         .small_button(
-                            egui::RichText::new("Check Update")
-                                .size(11.0)
-                                .color(TEXT_SECONDARY),
+                            egui::RichText::new(format!(
+                                "Check Update (v{})",
+                                env!("CARGO_PKG_VERSION")
+                            ))
+                            .size(11.0)
+                            .color(TEXT_SECONDARY),
                         )
                         .on_hover_text(format!(
                             "Current version v{} — check GitHub Releases",

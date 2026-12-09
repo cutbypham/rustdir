@@ -16,6 +16,7 @@ OutputBaseFilename=rustdir-{#AppVersion}-windows-x86_64-setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=assets\icon.ico
 UninstallDisplayIcon={app}\rustdir.exe
 
 [Languages]
@@ -30,8 +31,8 @@ Source: "README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\RustDir"; Filename: "{app}\rustdir.exe"
-Name: "{autodesktop}\RustDir"; Filename: "{app}\rustdir.exe"; Tasks: desktopicon
+Name: "{group}\RustDir"; Filename: "{app}\rustdir.exe"; IconFilename: "{app}\rustdir.exe"
+Name: "{autodesktop}\RustDir"; Filename: "{app}\rustdir.exe"; IconFilename: "{app}\rustdir.exe"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\rustdir.exe"; Description: "{cm:LaunchProgram,RustDir}"; Flags: nowait postinstall skipifsilent

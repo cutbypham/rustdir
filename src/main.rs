@@ -16,6 +16,9 @@ fn main() -> eframe::Result {
     if let Some(pos) = win_prefs.pos {
         viewport = viewport.with_position(pos);
     }
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+    }
 
     let options = eframe::NativeOptions {
         viewport,

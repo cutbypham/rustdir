@@ -1400,6 +1400,16 @@ pub fn open_in_explorer(path: &Path) {
 }
 
 #[cfg(windows)]
+pub fn open_recycle_bin() {
+    let _ = std::process::Command::new("explorer")
+        .arg("shell:RecycleBinFolder")
+        .spawn();
+}
+
+#[cfg(not(windows))]
+pub fn open_recycle_bin() {}
+
+#[cfg(windows)]
 pub fn open_in_terminal(path: &Path) {
     let dir = if path.is_dir() {
         path
