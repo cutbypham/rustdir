@@ -680,39 +680,119 @@ fn unique_dest_path(dest_dir: &Path, file_name: &str) -> PathBuf {
     dest_dir.join(format!("{file_name}_copy"))
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
-    let mut dummy = 0;
-    copy_dir_recursive_with_progress(src, dst, &mut dummy, 0, None)
-}
-
-fn copy_dir_recursive_with_progress(
+fn collect_copy_tasks(
     src: &Path,
     dst: &Path,
-    done: &mut usize,
-    total: usize,
-    progress_tx: Option<&std::sync::mpsc::Sender<TaskProgress>>,
+    tasks: &mut Vec<(PathBuf, PathBuf)>,
 ) -> std::io::Result<()> {
+    if !src.is_dir() {
+        tasks.push((src.to_path_buf(), dst.to_path_buf()));
+        return Ok(());
+    }
     fs::create_dir_all(dst)?;
-    *done += 1;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let ty = entry.file_type()?;
-        let name = entry.file_name();
-        let target = dst.join(&name);
+        let target = dst.join(entry.file_name());
         if ty.is_dir() {
-            copy_dir_recursive_with_progress(&entry.path(), &target, done, total, progress_tx)?;
+            collect_copy_tasks(&entry.path(), &target, tasks)?;
         } else {
-            fs::copy(entry.path(), &target)?;
-            *done += 1;
-            if let Some(tx) = progress_tx {
-                let _ = tx.send(TaskProgress {
-                    label: "Copying".to_string(),
-                    done: *done,
-                    total: total.max(*done),
-                    current_item: name.to_string_lossy().into_owned(),
-                });
-            }
+            tasks.push((entry.path(), target));
         }
+    }
+    Ok(())
+}
+
+fn run_parallel_copy_tasks(
+    tasks: &[(PathBuf, PathBuf)],
+    label: &str,
+    progress_tx: Option<&std::sync::mpsc::Sender<TaskProgress>>,
+) -> Result<(), String> {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let total = tasks.len();
+    if total == 0 {
+        return Ok(());
+    }
+    if total == 1 {
+        let (src, dst) = &tasks[0];
+        let name = src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        if let Some(tx) = progress_tx {
+            let _ = tx.send(TaskProgress {
+                label: label.to_string(),
+                done: 0,
+                total,
+                current_item: name.clone(),
+            });
+        }
+        fs::copy(src, dst).map_err(|e| format!("Failed to copy '{}': {e}", src.display()))?;
+        if let Some(tx) = progress_tx {
+            let _ = tx.send(TaskProgress {
+                label: label.to_string(),
+                done: 1,
+                total,
+                current_item: name,
+            });
+        }
+        return Ok(());
+    }
+
+    let next_idx = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    let has_err = AtomicBool::new(false);
+    let first_err: Mutex<Option<String>> = Mutex::new(None);
+    let max_threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(4, 8))
+        .unwrap_or(4);
+    let workers = total.min(max_threads);
+
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| loop {
+                if has_err.load(Ordering::Relaxed) {
+                    break;
+                }
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                if idx >= total {
+                    break;
+                }
+                let (src, dst) = &tasks[idx];
+                if let Err(e) = fs::copy(src, dst) {
+                    has_err.store(true, Ordering::Relaxed);
+                    if let Ok(mut err) = first_err.lock() {
+                        if err.is_none() {
+                            *err = Some(format!("Failed to copy '{}': {e}", src.display()));
+                        }
+                    }
+                    break;
+                }
+                let cur_done = done.fetch_add(1, Ordering::Relaxed) + 1;
+                if let Some(tx) = progress_tx {
+                    if cur_done == total || cur_done % 8 == 0 || total <= 24 {
+                        let name = src
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let _ = tx.send(TaskProgress {
+                            label: label.to_string(),
+                            done: cur_done,
+                            total,
+                            current_item: name,
+                        });
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(err) = first_err.into_inner().ok().flatten() {
+        return Err(err);
     }
     Ok(())
 }
@@ -768,12 +848,7 @@ pub fn copy_items_with_progress(
     replace: bool,
     progress_tx: Option<&std::sync::mpsc::Sender<TaskProgress>>,
 ) -> Result<usize, String> {
-    let total: usize = if progress_tx.is_some() {
-        sources.iter().map(|s| count_entries_recursive(s)).sum()
-    } else {
-        0
-    };
-    let mut done = 0usize;
+    let mut tasks: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut count = 0;
     for src in sources {
         let name = src
@@ -788,14 +863,6 @@ pub fn copy_items_with_progress(
         if src == &dst {
             continue;
         }
-        if let Some(tx) = progress_tx {
-            let _ = tx.send(TaskProgress {
-                label: "Copying".to_string(),
-                done,
-                total: total.max(done),
-                current_item: name.to_string(),
-            });
-        }
         if src.is_dir() {
             if dst.starts_with(src) {
                 return Err(format!("Cannot copy folder '{}' into itself", name));
@@ -803,26 +870,14 @@ pub fn copy_items_with_progress(
             if replace && dst.is_file() {
                 remove_existing_target(&dst)?;
             }
-            copy_dir_recursive_with_progress(src, &dst, &mut done, total, progress_tx)
-                .map_err(|e| format!("Failed to copy '{}': {e}", src.display()))?;
-        } else {
-            if replace && dst.is_dir() {
-                remove_existing_target(&dst)?;
-            }
-            fs::copy(src, &dst)
-                .map_err(|e| format!("Failed to copy '{}': {e}", src.display()))?;
-            done += 1;
-            if let Some(tx) = progress_tx {
-                let _ = tx.send(TaskProgress {
-                    label: "Copying".to_string(),
-                    done,
-                    total: total.max(done),
-                    current_item: name.to_string(),
-                });
-            }
+        } else if replace && dst.is_dir() {
+            remove_existing_target(&dst)?;
         }
+        collect_copy_tasks(src, &dst, &mut tasks)
+            .map_err(|e| format!("Failed to prepare copy '{}': {e}", src.display()))?;
         count += 1;
     }
+    run_parallel_copy_tasks(&tasks, "Copying", progress_tx)?;
     Ok(count)
 }
 
@@ -849,6 +904,7 @@ pub fn move_items_with_progress(
         .filter(|s| s.parent() != Some(dest_dir))
         .count();
     let mut count = 0;
+    let mut pending_file_copies: Vec<(PathBuf, PathBuf)> = Vec::new();
     for src in sources {
         if src.parent() == Some(dest_dir) {
             continue;
@@ -878,27 +934,36 @@ pub fn move_items_with_progress(
         }
 
         if fs::rename(src, &dst).is_err() {
-            // Cross-drive move fallback: copy then delete original
+            // Cross-drive move fallback: parallel copy then delete original
             if src.is_dir() {
-                copy_dir_recursive(src, &dst)
+                let mut tasks = Vec::new();
+                collect_copy_tasks(src, &dst, &mut tasks)
                     .map_err(|e| format!("Failed to move '{}': {e}", src.display()))?;
+                run_parallel_copy_tasks(&tasks, "Moving", progress_tx)?;
                 fs::remove_dir_all(src)
                     .map_err(|e| format!("Copied '{}', but failed to remove original: {e}", src.display()))?;
+                count += 1;
             } else {
-                fs::copy(src, &dst)
-                    .map_err(|e| format!("Failed to move '{}': {e}", src.display()))?;
-                fs::remove_file(src)
-                    .map_err(|e| format!("Copied '{}', but failed to remove original: {e}", src.display()))?;
+                pending_file_copies.push((src.clone(), dst));
+            }
+        } else {
+            count += 1;
+            if let Some(tx) = progress_tx {
+                let _ = tx.send(TaskProgress {
+                    label: "Moving".to_string(),
+                    done: count,
+                    total,
+                    current_item: name.to_string(),
+                });
             }
         }
-        count += 1;
-        if let Some(tx) = progress_tx {
-            let _ = tx.send(TaskProgress {
-                label: "Moving".to_string(),
-                done: count,
-                total,
-                current_item: name.to_string(),
-            });
+    }
+    if !pending_file_copies.is_empty() {
+        run_parallel_copy_tasks(&pending_file_copies, "Moving", progress_tx)?;
+        for (src, _) in &pending_file_copies {
+            fs::remove_file(src)
+                .map_err(|e| format!("Copied '{}', but failed to remove original: {e}", src.display()))?;
+            count += 1;
         }
     }
     Ok(count)

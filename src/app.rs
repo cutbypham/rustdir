@@ -138,12 +138,12 @@ struct TabState {
     current_path: PathBuf,
     history: Vec<PathBuf>,
     history_index: usize,
-    entries: Vec<FileEntry>,
+    entries: std::sync::Arc<Vec<FileEntry>>,
     selected: HashSet<PathBuf>,
     last_clicked: Option<PathBuf>,
     filter: String,
     recursive_search: bool,
-    ancestor_columns: Vec<(PathBuf, Vec<FileEntry>)>,
+    ancestor_columns: std::sync::Arc<Vec<(PathBuf, Vec<FileEntry>)>>,
 }
 
 impl TabState {
@@ -154,12 +154,12 @@ impl TabState {
             current_path: path.clone(),
             history: vec![path],
             history_index: 0,
-            entries: Vec::new(),
+            entries: std::sync::Arc::new(Vec::new()),
             selected: HashSet::new(),
             last_clicked: None,
             filter: String::new(),
             recursive_search: false,
-            ancestor_columns: Vec::new(),
+            ancestor_columns: std::sync::Arc::new(Vec::new()),
         }
     }
 
@@ -1063,6 +1063,14 @@ impl FileManagerApp {
     }
 
     fn reload_active_tab(&mut self) {
+        self.reload_active_tab_inner(true);
+    }
+
+    fn reload_active_tab_filter_only(&mut self) {
+        self.reload_active_tab_inner(false);
+    }
+
+    fn reload_active_tab_inner(&mut self, rebuild_ancestors: bool) {
         self.apply_sort_for_current_path();
         self.last_dir_mtime = std::fs::metadata(&self.tab().current_path)
             .and_then(|m| m.modified())
@@ -1110,17 +1118,19 @@ impl FileManagerApp {
                             let _ = self.dir_size_tx.send(e.path.clone());
                         }
                     }
-                    self.tabs[self.active_tab].entries = entries;
+                    self.tabs[self.active_tab].entries = std::sync::Arc::new(entries);
                     self.set_status(format!("{count} items"), false);
                 }
                 Err(e) => {
-                    self.tabs[self.active_tab].entries.clear();
+                    self.tabs[self.active_tab].entries = std::sync::Arc::new(Vec::new());
                     self.set_status(e, true);
                 }
             }
         }
 
-        self.rebuild_ancestor_columns();
+        if rebuild_ancestors {
+            self.rebuild_ancestor_columns();
+        }
     }
 
     fn rebuild_ancestor_columns(&mut self) {
@@ -1139,7 +1149,7 @@ impl FileManagerApp {
                 .unwrap_or_default();
             cols.push((dir_path, entries));
         }
-        self.tabs[self.active_tab].ancestor_columns = cols;
+        self.tabs[self.active_tab].ancestor_columns = std::sync::Arc::new(cols);
     }
 
     fn refresh_all(&mut self) {
@@ -1819,7 +1829,7 @@ impl FileManagerApp {
             if ctrl && i.key_pressed(egui::Key::A) {
                 let tab = &mut self.tabs[self.active_tab];
                 tab.selected.clear();
-                for e in &tab.entries {
+                for e in tab.entries.iter() {
                     tab.selected.insert(e.path.clone());
                 }
             }
@@ -1830,7 +1840,7 @@ impl FileManagerApp {
             self.save_session();
         }
         if filter_modified {
-            self.reload_active_tab();
+            self.reload_active_tab_filter_only();
         }
         if let Some(dir) = new_tab_dir {
             self.new_tab(dir, false);
@@ -2574,7 +2584,7 @@ impl FileManagerApp {
         div_xs: &mut Vec<f32>,
         actions: &mut Vec<PendingAction>,
     ) {
-        let cols = self.tab().ancestor_columns.clone();
+        let cols = std::sync::Arc::clone(&self.tab().ancestor_columns);
         if cols.is_empty() {
             return;
         }
@@ -3066,7 +3076,7 @@ impl FileManagerApp {
                         if filter_resp.changed() {
                             let tab = &mut self.tabs[self.active_tab];
                             tab.recursive_search = !tab.filter.trim().is_empty();
-                            self.reload_active_tab();
+                            self.reload_active_tab_filter_only();
                         }
                     });
                 });
@@ -3142,7 +3152,7 @@ impl FileManagerApp {
                         let tab = &mut self.tabs[self.active_tab];
                         tab.filter.clear();
                         tab.recursive_search = false;
-                        self.reload_active_tab();
+                        self.reload_active_tab_filter_only();
                     }
                     ui.add_space(4.0);
                 }
@@ -3284,30 +3294,54 @@ impl FileManagerApp {
                 ui.add_space(2.0);
 
                 // Rows
-                let entries = self.tab().entries.clone();
+                let entries = std::sync::Arc::clone(&self.tab().entries);
                 let selected_set = self.tab().selected.clone();
                 let active_filter = self.tab().filter.clone();
-                let mut row_rects: Vec<(PathBuf, egui::Rect)> = Vec::with_capacity(entries.len());
+                let last_clicked_path = self.tab().last_clicked.clone();
+                let mut row_rects: Vec<(PathBuf, egui::Rect)> = Vec::new();
                 let mut any_row_interacted = false;
 
-                let scroll_out = egui::ScrollArea::vertical()
-                    .id_salt("details_rows_scroll")
-                    .animated(false)
-                    .show(ui, |ui| {
-                        if self.view_mode == ActiveViewMode::Thumbnails {
-                            ui.set_min_width(row_inner_w);
-                            let tile_gap = 8.0f32;
-                            let cols = ((row_inner_w + tile_gap) / (self.thumb_size + tile_gap))
-                                .floor()
-                                .max(1.0) as usize;
-                            let tile_w = ((row_inner_w
-                                - tile_gap * (cols.saturating_sub(1) as f32))
-                                / cols as f32)
-                                .max(80.0);
-                            let thumb_box_h = (tile_w * 0.70).max(56.0);
-                            let icon_sz = (tile_w * 0.30).clamp(24.0, 72.0);
+                let scroll_out = if self.view_mode == ActiveViewMode::Thumbnails {
+                    let tile_gap = 8.0f32;
+                    let cols = ((row_inner_w + tile_gap) / (self.thumb_size + tile_gap))
+                        .floor()
+                        .max(1.0) as usize;
+                    let tile_w = ((row_inner_w - tile_gap * (cols.saturating_sub(1) as f32))
+                        / cols as f32)
+                        .max(80.0);
+                    let thumb_box_h = (tile_w * 0.70).max(56.0);
+                    let icon_sz = (tile_w * 0.30).clamp(24.0, 72.0);
+                    let tile_row_h = thumb_box_h + 36.0;
+                    let total_thumb_rows = entries.len().div_ceil(cols);
 
-                            for chunk in entries.chunks(cols) {
+                    egui::ScrollArea::vertical()
+                        .id_salt("details_rows_scroll")
+                        .animated(false)
+                        .show_rows(ui, tile_row_h, total_thumb_rows, |ui, row_range| {
+                            ui.set_min_width(row_inner_w);
+                            ui.spacing_mut().item_spacing.y = tile_gap;
+                            if self.scroll_to_selected {
+                                if let Some(target_idx) = last_clicked_path
+                                    .as_ref()
+                                    .and_then(|p| entries.iter().position(|e| &e.path == p))
+                                {
+                                    let tr = target_idx / cols;
+                                    let y = ui.max_rect().top()
+                                        + (tr as f32) * (tile_row_h + tile_gap);
+                                    ui.scroll_to_rect(
+                                        egui::Rect::from_min_size(
+                                            egui::pos2(ui.max_rect().left(), y),
+                                            egui::vec2(row_inner_w, tile_row_h),
+                                        ),
+                                        None,
+                                    );
+                                    self.scroll_to_selected = false;
+                                }
+                            }
+                            for r_idx in row_range {
+                                let start = r_idx * cols;
+                                let end = (start + cols).min(entries.len());
+                                let chunk = &entries[start..end];
                                 ui.horizontal_top(|ui| {
                                     ui.spacing_mut().item_spacing.x = tile_gap;
                                     for entry in chunk {
@@ -3496,13 +3530,35 @@ impl FileManagerApp {
                                         });
                                     }
                                 });
-                                ui.add_space(tile_gap);
                             }
-                            return;
-                        }
-
-                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                        for (row_idx, entry) in entries.iter().enumerate() {
+                        })
+                } else {
+                    let row_h = 24.0f32;
+                    egui::ScrollArea::vertical()
+                        .id_salt("details_rows_scroll")
+                        .animated(false)
+                        .show_rows(ui, row_h, entries.len(), |ui, row_range| {
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                            if self.scroll_to_selected {
+                                if let Some(target_idx) = last_clicked_path
+                                    .as_ref()
+                                    .and_then(|p| entries.iter().position(|e| &e.path == p))
+                                {
+                                    let y = ui.max_rect().top()
+                                        + (target_idx as f32)
+                                            * (row_h + ui.spacing().item_spacing.y);
+                                    ui.scroll_to_rect(
+                                        egui::Rect::from_min_size(
+                                            egui::pos2(ui.max_rect().left(), y),
+                                            egui::vec2(row_inner_w, row_h),
+                                        ),
+                                        None,
+                                    );
+                                    self.scroll_to_selected = false;
+                                }
+                            }
+                            for row_idx in row_range {
+                                let entry = &entries[row_idx];
                             let is_selected = selected_set.contains(&entry.path);
                             let icon = entry_icon(entry);
                             let mod_str = entry
@@ -3690,7 +3746,8 @@ impl FileManagerApp {
                                 self.show_entry_context_menu(ui, entry, actions);
                             });
                         }
-                    });
+                    })
+                };
 
                 // Drag-select (marquee box): middle-drag anywhere in the list, or left-drag from empty space
                 let list_rect = scroll_out.inner_rect;
@@ -4265,7 +4322,7 @@ impl eframe::App for FileManagerApp {
         if let Some((gen_id, tab_idx, entries)) = completed_search {
             if gen_id == self.search_gen && tab_idx < self.tabs.len() {
                 let count = entries.len();
-                self.tabs[tab_idx].entries = entries;
+                self.tabs[tab_idx].entries = std::sync::Arc::new(entries);
                 self.search_in_flight = false;
                 self.set_status(format!("{count} matches (with subfolders)"), false);
             }
