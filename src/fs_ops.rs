@@ -129,6 +129,16 @@ pub fn format_size(bytes: u64) -> String {
 }
 
 #[cfg(windows)]
+pub fn drives_bitmask() -> u32 {
+    unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() }
+}
+
+#[cfg(not(windows))]
+pub fn drives_bitmask() -> u32 {
+    0
+}
+
+#[cfg(windows)]
 pub fn list_drives() -> Vec<DriveInfo> {
     use std::ffi::OsString;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};

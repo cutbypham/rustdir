@@ -643,6 +643,7 @@ pub struct FileManagerApp {
 
     last_auto_check: std::time::Instant,
     last_dir_mtime: Option<std::time::SystemTime>,
+    last_drives_mask: u32,
     archive_rx: Option<Receiver<Result<ArchiveJobResult, String>>>,
     transfer_rx: Option<Receiver<Result<TransferJobResult, String>>>,
     task_progress_rx: Option<Receiver<TaskProgress>>,
@@ -790,6 +791,7 @@ impl FileManagerApp {
             marquee_button: None,
             last_auto_check: std::time::Instant::now(),
             last_dir_mtime: None,
+            last_drives_mask: fs_ops::drives_bitmask(),
             archive_rx: None,
             transfer_rx: None,
             task_progress_rx: None,
@@ -1141,6 +1143,7 @@ impl FileManagerApp {
     }
 
     fn refresh_all(&mut self) {
+        self.last_drives_mask = fs_ops::drives_bitmask();
         self.drives = fs_ops::list_drives();
         self.folder_sizes.clear();
         self.folder_size_requested.clear();
@@ -4228,6 +4231,11 @@ impl eframe::App for FileManagerApp {
             && self.last_auto_check.elapsed() >= std::time::Duration::from_millis(250)
         {
             self.last_auto_check = std::time::Instant::now();
+            let drive_mask = fs_ops::drives_bitmask();
+            if drive_mask != self.last_drives_mask {
+                self.last_drives_mask = drive_mask;
+                self.drives = fs_ops::list_drives();
+            }
             let cur_mtime = std::fs::metadata(&self.tab().current_path)
                 .and_then(|m| m.modified())
                 .ok();
