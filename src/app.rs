@@ -676,6 +676,7 @@ impl FileManagerApp {
         cc.egui_ctx.set_visuals(visuals);
         cc.egui_ctx.global_style_mut(|s| {
             s.animation_time = 0.0;
+            s.interaction.tooltip_delay = 0.0;
         });
 
         let session = session_file_path()
@@ -717,26 +718,71 @@ impl FileManagerApp {
             }
         });
 
+        let thumb_cache_dir = dirs::data_local_dir().map(|d| d.join("RustDir").join("thumbs"));
+        if let Some(dir) = &thumb_cache_dir {
+            let _ = std::fs::create_dir_all(dir);
+        }
+
         let (thumb_tx, thumb_worker_rx) = mpsc::channel::<PathBuf>();
         let (thumb_worker_tx, thumb_rx) = mpsc::channel::<(PathBuf, egui::ColorImage)>();
         std::thread::spawn(move || {
+            let cache_path_for = |p: &Path| -> Option<PathBuf> {
+                let dir = thumb_cache_dir.as_ref()?;
+                let meta = std::fs::metadata(p).ok()?;
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let mut h: u64 = 0xcbf29ce484222325;
+                for &b in p.to_string_lossy().as_bytes() {
+                    h ^= b as u64;
+                    h = h.wrapping_mul(0x100000001b3);
+                }
+                for b in meta.len().to_le_bytes() {
+                    h ^= b as u64;
+                    h = h.wrapping_mul(0x100000001b3);
+                }
+                for b in mtime.to_le_bytes() {
+                    h ^= b as u64;
+                    h = h.wrapping_mul(0x100000001b3);
+                }
+                Some(dir.join(format!("{h:016x}.png")))
+            };
+
             while let Ok(path) = thumb_worker_rx.recv() {
-                let ext = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("")
-                    .to_lowercase();
-                let dyn_img = if is_video_ext(&ext) {
-                    extract_video_thumbnail(&path)
+                let cache_path = cache_path_for(&path);
+                let cached_img = cache_path
+                    .as_ref()
+                    .filter(|cp| cp.exists())
+                    .and_then(|cp| image::open(cp).ok());
+
+                let dyn_img = if let Some(img) = cached_img {
+                    Some(img)
                 } else {
-                    let too_big = std::fs::metadata(&path)
-                        .is_ok_and(|m| m.len() > 30 * 1024 * 1024);
-                    if too_big {
-                        None
+                    let ext = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_lowercase();
+                    let loaded = if is_video_ext(&ext) {
+                        extract_video_thumbnail(&path)
                     } else {
-                        image::open(&path).ok().map(|img| img.thumbnail(280, 280))
+                        let too_big = std::fs::metadata(&path)
+                            .is_ok_and(|m| m.len() > 30 * 1024 * 1024);
+                        if too_big {
+                            None
+                        } else {
+                            image::open(&path).ok().map(|img| img.thumbnail(280, 280))
+                        }
+                    };
+                    if let (Some(img), Some(cp)) = (&loaded, &cache_path) {
+                        let _ = img.save(cp);
                     }
+                    loaded
                 };
+
                 if let Some(thumb) = dyn_img {
                     let rgba = thumb.to_rgba8();
                     let size = [rgba.width() as usize, rgba.height() as usize];
@@ -3302,56 +3348,136 @@ impl FileManagerApp {
                 let mut any_row_interacted = false;
 
                 let scroll_out = if self.view_mode == ActiveViewMode::Thumbnails {
-                    let tile_gap = 8.0f32;
-                    let cols = ((row_inner_w + tile_gap) / (self.thumb_size + tile_gap))
-                        .floor()
-                        .max(1.0) as usize;
-                    let tile_w = ((row_inner_w - tile_gap * (cols.saturating_sub(1) as f32))
-                        / cols as f32)
-                        .max(80.0);
-                    let thumb_box_h = (tile_w * 0.70).max(56.0);
-                    let icon_sz = (tile_w * 0.30).clamp(24.0, 72.0);
-                    let tile_row_h = thumb_box_h + 36.0;
-                    let total_thumb_rows = entries.len().div_ceil(cols);
+                    let tile_gap = 6.0f32;
+                    let target_h = (self.thumb_size * 0.90).clamp(80.0, 320.0);
+
+                    struct RiverRow {
+                        start: usize,
+                        end: usize,
+                        height: f32,
+                        widths: Vec<f32>,
+                        y: f32,
+                    }
+
+                    let mut river_rows: Vec<RiverRow> = Vec::new();
+                    let mut cur_start = 0usize;
+                    let mut cur_aspects: Vec<f32> = Vec::new();
+                    let mut sum_w = 0.0f32;
+                    let mut cur_y = 0.0f32;
+
+                    for (idx, entry) in entries.iter().enumerate() {
+                        let aspect = self
+                            .thumb_cache
+                            .get(&entry.path)
+                            .map(|tex| {
+                                let sz = tex.resolution_vec2();
+                                (sz.x / sz.y.max(1.0)).clamp(0.45, 2.6)
+                            })
+                            .unwrap_or(1.15);
+                        let item_w = target_h * aspect;
+                        cur_aspects.push(aspect);
+                        sum_w += item_w;
+
+                        let count = cur_aspects.len();
+                        let gaps = tile_gap * (count.saturating_sub(1) as f32);
+                        let avail = (row_inner_w - gaps).max(80.0);
+                        if sum_w >= avail {
+                            let row_h = (target_h * (avail / sum_w))
+                                .clamp(target_h * 0.60, target_h * 1.45);
+                            let mut widths: Vec<f32> =
+                                cur_aspects.iter().map(|a| (row_h * a).max(48.0)).collect();
+                            let used: f32 = widths.iter().sum();
+                            if let Some(last) = widths.last_mut() {
+                                *last = (*last + (avail - used)).max(48.0);
+                            }
+                            river_rows.push(RiverRow {
+                                start: cur_start,
+                                end: idx + 1,
+                                height: row_h,
+                                widths,
+                                y: cur_y,
+                            });
+                            cur_y += row_h + tile_gap;
+                            cur_start = idx + 1;
+                            cur_aspects.clear();
+                            sum_w = 0.0;
+                        }
+                    }
+                    if !cur_aspects.is_empty() {
+                        let widths: Vec<f32> = cur_aspects
+                            .iter()
+                            .map(|a| (target_h * a).max(48.0))
+                            .collect();
+                        river_rows.push(RiverRow {
+                            start: cur_start,
+                            end: entries.len(),
+                            height: target_h,
+                            widths,
+                            y: cur_y,
+                        });
+                    }
 
                     egui::ScrollArea::vertical()
                         .id_salt("details_rows_scroll")
                         .animated(false)
-                        .show_rows(ui, tile_row_h, total_thumb_rows, |ui, row_range| {
+                        .show_viewport(ui, |ui, viewport| {
                             ui.set_min_width(row_inner_w);
                             ui.spacing_mut().item_spacing.y = tile_gap;
+
                             if self.scroll_to_selected {
                                 if let Some(target_idx) = last_clicked_path
                                     .as_ref()
                                     .and_then(|p| entries.iter().position(|e| &e.path == p))
                                 {
-                                    let tr = target_idx / cols;
-                                    let y = ui.max_rect().top()
-                                        + (tr as f32) * (tile_row_h + tile_gap);
-                                    ui.scroll_to_rect(
-                                        egui::Rect::from_min_size(
-                                            egui::pos2(ui.max_rect().left(), y),
-                                            egui::vec2(row_inner_w, tile_row_h),
-                                        ),
-                                        None,
-                                    );
+                                    if let Some(rr) = river_rows
+                                        .iter()
+                                        .find(|r| target_idx >= r.start && target_idx < r.end)
+                                    {
+                                        let y = ui.max_rect().top() + rr.y;
+                                        ui.scroll_to_rect(
+                                            egui::Rect::from_min_size(
+                                                egui::pos2(ui.max_rect().left(), y),
+                                                egui::vec2(row_inner_w, rr.height),
+                                            ),
+                                            None,
+                                        );
+                                    }
                                     self.scroll_to_selected = false;
                                 }
                             }
-                            for r_idx in row_range {
-                                let start = r_idx * cols;
-                                let end = (start + cols).min(entries.len());
-                                let chunk = &entries[start..end];
+
+                            let first_vis = river_rows
+                                .iter()
+                                .position(|r| r.y + r.height >= viewport.min.y)
+                                .unwrap_or(river_rows.len());
+                            let last_vis = river_rows
+                                .iter()
+                                .rposition(|r| r.y <= viewport.max.y)
+                                .map(|i| i + 1)
+                                .unwrap_or(first_vis);
+
+                            let top_skip = river_rows.get(first_vis).map(|r| r.y).unwrap_or(0.0);
+                            if top_skip > 0.0 {
+                                ui.allocate_exact_size(
+                                    egui::vec2(row_inner_w, top_skip),
+                                    egui::Sense::hover(),
+                                );
+                            }
+
+                            for rr in &river_rows[first_vis..last_vis.max(first_vis)] {
+                                let row_h = rr.height;
                                 ui.horizontal_top(|ui| {
                                     ui.spacing_mut().item_spacing.x = tile_gap;
-                                    for entry in chunk {
+                                    for (offset, entry) in entries[rr.start..rr.end].iter().enumerate() {
+                                        let tile_w = rr.widths[offset];
                                         let is_selected = selected_set.contains(&entry.path);
-                                        let tile_id =
-                                            ui.scope_id().with(("thumb_tile", &entry.path));
-                                        let is_hovered = ui
-                                            .ctx()
-                                            .read_response(tile_id)
-                                            .is_some_and(|r| r.hovered());
+                                        let (tile_rect, tile_resp) = ui.allocate_exact_size(
+                                            egui::vec2(tile_w, row_h),
+                                            egui::Sense::click_and_drag(),
+                                        );
+                                        let is_hovered =
+                                            tile_resp.hovered() || ui.rect_contains_pointer(tile_rect);
+                                        let tile_resp = tile_resp.on_hover_text(&entry.name);
 
                                         let bg = if is_selected {
                                             CHROME_SELECTED_BG
@@ -3361,7 +3487,9 @@ impl FileManagerApp {
                                             BG_SURFACE
                                         };
                                         let stroke = if is_selected {
-                                            egui::Stroke::new(1.5, ACCENT_BLUE)
+                                            egui::Stroke::new(2.0, ACCENT_BLUE)
+                                        } else if is_hovered {
+                                            egui::Stroke::new(1.0, ACCENT_BLUE)
                                         } else {
                                             egui::Stroke::new(1.0, OUTLINE_SUBTLE)
                                         };
@@ -3378,87 +3506,137 @@ impl FileManagerApp {
                                             let _ = self.thumb_tx.send(entry.path.clone());
                                         }
 
-                                        let frame_inner = egui::Frame::NONE
-                                            .fill(bg)
-                                            .stroke(stroke)
-                                            .corner_radius(8.0)
-                                            .inner_margin(egui::Margin::same(6))
-                                            .show(ui, |ui| {
-                                                ui.set_min_width(tile_w - 12.0);
-                                                ui.set_max_width(tile_w - 12.0);
-                                                ui.vertical_centered(|ui| {
-                                                    ui.allocate_ui_with_layout(
-                                                        egui::vec2(tile_w - 12.0, thumb_box_h),
-                                                        egui::Layout::centered_and_justified(
-                                                            egui::Direction::LeftToRight,
-                                                        ),
-                                                        |ui| {
-                                                            if let Some(tex) =
-                                                                self.thumb_cache.get(&entry.path)
-                                                            {
-                                                                let tex_sz = tex.resolution_vec2();
-                                                                let max_w = tile_w - 14.0;
-                                                                let scale = (max_w / tex_sz.x)
-                                                                    .min(thumb_box_h / tex_sz.y);
-                                                                ui.image((
-                                                                    tex.id(),
-                                                                    tex_sz * scale,
-                                                                ));
-                                                            } else {
-                                                                ui.label(
-                                                                    egui::RichText::new(
-                                                                        entry_icon(entry),
-                                                                    )
-                                                                    .size(icon_sz),
-                                                                );
-                                                            }
-                                                        },
-                                                    );
+                                        let p = ui.painter();
 
-                                                    ui.add_space(4.0);
-                                                    let base_color = if is_selected {
-                                                        CHROME_SELECTED_FG
-                                                    } else if entry.is_hidden {
-                                                        TEXT_SECONDARY
-                                                    } else {
-                                                        TEXT_PRIMARY
-                                                    };
-                                                    let name_job = highlighted_name_job(
-                                                        "",
-                                                        &entry.name,
-                                                        &active_filter,
-                                                        base_color,
-                                                        is_selected,
-                                                    );
-                                                    ui.horizontal(|ui| {
-                                                        ui.spacing_mut().item_spacing.x = 3.0;
-                                                        if let Some((badge, color, tip)) =
-                                                            sync_badge(entry.sync_status)
-                                                        {
-                                                            ui.label(
-                                                                egui::RichText::new(badge)
-                                                                    .size(11.0)
-                                                                    .strong()
-                                                                    .color(color),
-                                                            )
-                                                            .on_hover_text(tip);
-                                                        }
-                                                        ui.add(
-                                                            egui::Label::new(name_job).truncate(),
-                                                        );
-                                                    });
-                                                });
-                                            });
+                                        if let Some(tex) = self.thumb_cache.get(&entry.path) {
+                                            p.rect_filled(tile_rect, 6.0, BG_SURFACE);
+                                            let tex_sz = tex.resolution_vec2();
+                                            let scale = (tile_rect.width() / tex_sz.x)
+                                                .max(tile_rect.height() / tex_sz.y);
+                                            let draw_sz = tex_sz * scale;
+                                            let img_rect = egui::Rect::from_center_size(
+                                                tile_rect.center(),
+                                                draw_sz,
+                                            );
+                                            let clipped_p = p.with_clip_rect(tile_rect);
+                                            clipped_p.image(
+                                                tex.id(),
+                                                img_rect,
+                                                egui::Rect::from_min_max(
+                                                    egui::pos2(0.0, 0.0),
+                                                    egui::pos2(1.0, 1.0),
+                                                ),
+                                                egui::Color32::WHITE,
+                                            );
+                                            let mut name_job = highlighted_name_job(
+                                                "",
+                                                &entry.name,
+                                                &active_filter,
+                                                CHROME_SELECTED_FG,
+                                                is_selected,
+                                            );
+                                            name_job.wrap.max_width =
+                                                (tile_rect.width() - 12.0).max(24.0);
+                                            name_job.wrap.max_rows = 2;
+                                            name_job.wrap.break_anywhere = true;
+                                            let galley = p.layout_job(name_job);
+                                            let cap_h = (galley.size().y + 6.0)
+                                                .clamp(20.0, (row_h * 0.48).max(20.0));
+                                            let cap_rect = egui::Rect::from_min_max(
+                                                egui::pos2(
+                                                    tile_rect.left(),
+                                                    tile_rect.bottom() - cap_h,
+                                                ),
+                                                tile_rect.max,
+                                            );
+                                            let cap_alpha = if is_selected || is_hovered {
+                                                215
+                                            } else {
+                                                165
+                                            };
+                                            clipped_p.rect_filled(
+                                                cap_rect,
+                                                0.0,
+                                                egui::Color32::from_rgba_unmultiplied(
+                                                    18, 20, 24, cap_alpha,
+                                                ),
+                                            );
+                                            clipped_p.galley(
+                                                egui::pos2(
+                                                    cap_rect.left() + 6.0,
+                                                    cap_rect.center().y - galley.size().y * 0.5,
+                                                ),
+                                                galley,
+                                                CHROME_SELECTED_FG,
+                                            );
+                                        } else {
+                                            p.rect_filled(tile_rect, 6.0, bg);
+                                            let icon_sz = (row_h * 0.34).clamp(20.0, 56.0);
+                                            p.text(
+                                                egui::pos2(
+                                                    tile_rect.center().x,
+                                                    tile_rect.center().y - 8.0,
+                                                ),
+                                                egui::Align2::CENTER_CENTER,
+                                                entry_icon(entry),
+                                                egui::FontId::proportional(icon_sz),
+                                                TEXT_PRIMARY,
+                                            );
+                                            let base_color = if is_selected {
+                                                CHROME_SELECTED_FG
+                                            } else if entry.is_hidden {
+                                                TEXT_SECONDARY
+                                            } else {
+                                                TEXT_PRIMARY
+                                            };
+                                            let mut name_job = highlighted_name_job(
+                                                "",
+                                                &entry.name,
+                                                &active_filter,
+                                                base_color,
+                                                is_selected,
+                                            );
+                                            name_job.wrap.max_width =
+                                                (tile_rect.width() - 12.0).max(24.0);
+                                            name_job.wrap.max_rows = 2;
+                                            name_job.wrap.break_anywhere = true;
+                                            let galley = p.layout_job(name_job);
+                                            let clipped_p = p.with_clip_rect(tile_rect.shrink(4.0));
+                                            clipped_p.galley(
+                                                egui::pos2(
+                                                    (tile_rect.center().x
+                                                        - galley.size().x * 0.5)
+                                                        .max(tile_rect.left() + 6.0),
+                                                    tile_rect.bottom() - galley.size().y - 6.0,
+                                                ),
+                                                galley,
+                                                base_color,
+                                            );
+                                        }
 
-                                        let tile_resp = ui.interact(
-                                            frame_inner.response.rect,
-                                            tile_id,
-                                            egui::Sense::click_and_drag(),
+                                        if let Some((badge, color, _tip)) =
+                                            sync_badge(entry.sync_status)
+                                        {
+                                            p.text(
+                                                egui::pos2(
+                                                    tile_rect.left() + 6.0,
+                                                    tile_rect.top() + 5.0,
+                                                ),
+                                                egui::Align2::LEFT_TOP,
+                                                badge,
+                                                egui::FontId::proportional(11.0),
+                                                color,
+                                            );
+                                        }
+
+                                        p.rect_stroke(
+                                            tile_rect,
+                                            6.0,
+                                            stroke,
+                                            egui::StrokeKind::Inside,
                                         );
-                                        row_rects.push((
-                                            entry.path.clone(),
-                                            frame_inner.response.rect,
-                                        ));
+
+                                        row_rects.push((entry.path.clone(), tile_rect));
 
                                         if tile_resp
                                             .drag_started_by(egui::PointerButton::Primary)
@@ -3484,15 +3662,15 @@ impl FileManagerApp {
 
                                         if entry.is_dir
                                             && self.drag_payload.is_some()
-                                            && ui.rect_contains_pointer(frame_inner.response.rect)
+                                            && ui.rect_contains_pointer(tile_rect)
                                             && !self
                                                 .drag_payload
                                                 .as_ref()
                                                 .is_some_and(|srcs| srcs.contains(&entry.path))
                                         {
                                             ui.painter().rect_stroke(
-                                                frame_inner.response.rect,
-                                                8.0,
+                                                tile_rect,
+                                                6.0,
                                                 egui::Stroke::new(1.5, egui::Color32::WHITE),
                                                 egui::StrokeKind::Inside,
                                             );
@@ -3530,6 +3708,22 @@ impl FileManagerApp {
                                         });
                                     }
                                 });
+                            }
+
+                            let total_h = river_rows
+                                .last()
+                                .map(|r| r.y + r.height)
+                                .unwrap_or(0.0);
+                            let rendered_end = river_rows
+                                .get(last_vis.saturating_sub(1))
+                                .map(|r| r.y + r.height)
+                                .unwrap_or(top_skip);
+                            let bottom_skip = (total_h - rendered_end).max(0.0);
+                            if bottom_skip > 0.0 {
+                                ui.allocate_exact_size(
+                                    egui::vec2(row_inner_w, bottom_skip),
+                                    egui::Sense::hover(),
+                                );
                             }
                         })
                 } else {
