@@ -1,7 +1,8 @@
 use crate::fs_ops::{
-    self, DriveInfo, FileEntry, SortBy, SortOrder, compute_dir_size, format_drive_free_gb,
-    format_drive_free_total_gb, format_size, fuzzy_match, fuzzy_match_indices, path_breadcrumbs,
-    read_dir_entries, search_dir_recursive,
+    self, CloudSyncStatus, DriveInfo, FileEntry, SortBy, SortOrder, TaskProgress, UpdateInfo,
+    compute_dir_size, format_drive_free_gb, format_drive_free_total_gb, format_size,
+    fuzzy_match_indices, is_google_drive_path, path_breadcrumbs, read_dir_entries,
+    restore_from_trash, search_dir_recursive,
 };
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
@@ -23,6 +24,12 @@ const TEXT_SECONDARY: egui::Color32 = egui::Color32::from_rgb(154, 160, 166); //
 const OUTLINE_SUBTLE: egui::Color32 = egui::Color32::from_rgb(60, 64, 67); // #3C4043
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveViewMode {
+    Details,
+    Thumbnails,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClipboardOp {
     Copy,
     Cut,
@@ -35,11 +42,63 @@ struct FileClipboard {
 }
 
 #[derive(Debug, Clone)]
+enum ReplaceKind {
+    Transfer {
+        is_move: bool,
+        clear_clipboard: bool,
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+    },
+    Extract {
+        archive: PathBuf,
+        into_subfolder: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
 enum ActiveModal {
     NewFolder { input: String },
     NewFile { input: String },
     Rename { target: PathBuf, input: String },
-    ConfirmTrash { targets: Vec<PathBuf> },
+    ReplaceConfirm {
+        kind: ReplaceKind,
+        conflicts: Vec<String>,
+    },
+    ExtractPrompt {
+        archive: PathBuf,
+        pos: Option<egui::Pos2>,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum UndoAction {
+    Trash(Vec<PathBuf>),
+    Move(Vec<(PathBuf, PathBuf)>),
+    Rename { from: PathBuf, to: PathBuf },
+    Extract(Vec<PathBuf>),
+}
+
+enum ArchiveJobResult {
+    Compressed(String),
+    Extracted {
+        msg: String,
+        created_paths: Vec<PathBuf>,
+    },
+}
+
+struct TransferJobResult {
+    is_move: bool,
+    clear_clipboard: bool,
+    count: usize,
+    dest_dir: PathBuf,
+    expected_moves: Vec<(PathBuf, PathBuf)>,
+}
+
+#[derive(Debug, Clone)]
+struct UndoEntry {
+    label: String,
+    action: UndoAction,
+    created_at: std::time::Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -57,6 +116,17 @@ enum PendingAction {
     CopyPath(PathBuf),
     MoveTo(Vec<PathBuf>, PathBuf),
     CopyTo(Vec<PathBuf>, PathBuf),
+    Undo,
+    ShellVerb(PathBuf, &'static str),
+    OpenInExplorer(PathBuf),
+    OpenInTerminal(PathBuf),
+    CompressToZip(Vec<PathBuf>),
+    ExtractArchive {
+        archive: PathBuf,
+        into_subfolder: bool,
+    },
+    CheckForUpdates,
+    DownloadUpdate(UpdateInfo),
     Refresh,
 }
 
@@ -90,6 +160,15 @@ impl TabState {
             recursive_search: false,
             ancestor_columns: Vec::new(),
         }
+    }
+
+    fn folder_name(&self) -> String {
+        self.current_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| self.current_path.to_string_lossy().to_string())
     }
 
     fn title(&self) -> String {
@@ -199,6 +278,27 @@ fn highlighted_name_job(
     job
 }
 
+fn sync_badge(status: CloudSyncStatus) -> Option<(&'static str, egui::Color32, &'static str)> {
+    match status {
+        CloudSyncStatus::None => None,
+        CloudSyncStatus::Synced => Some((
+            "✓",
+            egui::Color32::from_rgb(52, 168, 83),
+            "Google Drive / Cloud: Synced locally",
+        )),
+        CloudSyncStatus::Syncing => Some((
+            "↻",
+            egui::Color32::from_rgb(244, 180, 0),
+            "Google Drive / Cloud: Uploading / Syncing...",
+        )),
+        CloudSyncStatus::CloudOnly => Some((
+            "☁",
+            egui::Color32::from_rgb(138, 180, 248),
+            "Google Drive / Cloud: Online-only",
+        )),
+    }
+}
+
 fn entry_icon(entry: &FileEntry) -> &'static str {
     if entry.is_dir {
         return "📁";
@@ -271,8 +371,10 @@ struct SessionData {
     tabs_width: f32,
     pinned_height: f32,
     name_col_width: f32,
+    thumb_size: f32,
     window: WindowPrefs,
     path_sorts: HashMap<PathBuf, (SortBy, SortOrder)>,
+    path_views: HashMap<PathBuf, ActiveViewMode>,
 }
 
 fn sort_to_str(by: SortBy, order: SortOrder) -> (&'static str, &'static str) {
@@ -310,15 +412,17 @@ fn save_session_to(
     tabs_width: f32,
     pinned_height: f32,
     name_col_width: f32,
+    thumb_size: f32,
     window: &WindowPrefs,
     path_sorts: &HashMap<PathBuf, (SortBy, SortOrder)>,
+    path_views: &HashMap<PathBuf, ActiveViewMode>,
 ) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     let max_flag = if window.maximized { 1 } else { 0 };
     let mut out = format!(
-        "active={active_tab}\ntabs_width={tabs_width:.1}\npinned_height={pinned_height:.1}\nname_col_width={name_col_width:.1}\nwin_maximized={max_flag}\nwin_size={:.1},{:.1}\n",
+        "active={active_tab}\ntabs_width={tabs_width:.1}\npinned_height={pinned_height:.1}\nname_col_width={name_col_width:.1}\nthumb_size={thumb_size:.1}\nwin_maximized={max_flag}\nwin_size={:.1},{:.1}\n",
         window.size[0], window.size[1]
     );
     if let Some([x, y]) = window.pos {
@@ -332,6 +436,13 @@ fn save_session_to(
         let (b, o) = sort_to_str(*by, *ord);
         out.push_str(&format!("sort|{b}|{o}|{}\n", dir.display()));
     }
+    for (dir, mode) in path_views {
+        let v = match mode {
+            ActiveViewMode::Details => "details",
+            ActiveViewMode::Thumbnails => "thumbnails",
+        };
+        out.push_str(&format!("view|{v}|{}\n", dir.display()));
+    }
     let _ = std::fs::write(path, out);
 }
 
@@ -341,11 +452,12 @@ fn load_session_from(path: &Path) -> Option<SessionData> {
     let mut tabs_width = 150.0f32;
     let mut pinned_height = 48.0f32;
     let mut name_col_width = 320.0f32;
+    let mut thumb_size = 132.0f32;
     let mut window = WindowPrefs::default();
     let mut tabs = Vec::new();
     let mut path_sorts = HashMap::new();
+    let mut path_views = HashMap::new();
     let mut next_id = 1u64;
-    let mut seen_pinned = false;
 
     for line in content.lines() {
         if let Some(rest) = line.strip_prefix("active=") {
@@ -364,6 +476,19 @@ fn load_session_from(path: &Path) -> Option<SessionData> {
             if let Ok(w) = rest.trim().parse::<f32>() {
                 name_col_width = w.clamp(140.0, 900.0);
             }
+        } else if let Some(rest) = line.strip_prefix("thumb_size=") {
+            if let Ok(s) = rest.trim().parse::<f32>() {
+                thumb_size = s.clamp(80.0, 320.0);
+            }
+        } else if let Some(rest) = line.strip_prefix("view|") {
+            if let Some((v_str, dir)) = rest.split_once('|') {
+                let mode = if v_str.trim() == "thumbnails" {
+                    ActiveViewMode::Thumbnails
+                } else {
+                    ActiveViewMode::Details
+                };
+                path_views.insert(PathBuf::from(dir.trim()), mode);
+            }
         } else if let Some(rest) = line.strip_prefix("win_maximized=") {
             window.maximized = rest.trim() == "1" || rest.trim().eq_ignore_ascii_case("true");
         } else if let Some(rest) = line.strip_prefix("win_size=") {
@@ -380,11 +505,7 @@ fn load_session_from(path: &Path) -> Option<SessionData> {
             }
         } else if let Some(rest) = line.strip_prefix("tab|") {
             if let Some((pin_str, dir_str)) = rest.split_once('|') {
-                let want_pin = pin_str.trim() == "1";
-                let pinned = want_pin && !seen_pinned;
-                if pinned {
-                    seen_pinned = true;
-                }
+                let pinned = pin_str.trim() == "1";
                 let dir = PathBuf::from(dir_str.trim());
                 if dir.is_dir() && !tabs.iter().any(|t: &TabState| t.current_path == dir) {
                     tabs.push(TabState::new(next_id, dir, pinned));
@@ -411,8 +532,10 @@ fn load_session_from(path: &Path) -> Option<SessionData> {
             tabs_width,
             pinned_height,
             name_col_width,
+            thumb_size,
             window,
             path_sorts,
+            path_views,
         })
     }
 }
@@ -421,6 +544,51 @@ fn default_user_dir() -> PathBuf {
     dirs::home_dir()
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from(r"C:\"))
+}
+
+fn is_video_ext(ext: &str) -> bool {
+    matches!(ext, "mp4" | "mov" | "mkv" | "avi" | "webm" | "m4v")
+}
+
+fn extract_video_thumbnail(path: &Path) -> Option<image::DynamicImage> {
+    let run_ffmpeg = |seek: &str| -> Option<Vec<u8>> {
+        let mut cmd = std::process::Command::new("ffmpeg");
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-ss",
+            seek,
+            "-i",
+        ])
+        .arg(path)
+        .args([
+            "-vframes",
+            "1",
+            "-vf",
+            "scale=280:280:force_original_aspect_ratio=decrease",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "png",
+            "-",
+        ]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let out = cmd.output().ok()?;
+        if out.status.success() && !out.stdout.is_empty() {
+            Some(out.stdout)
+        } else {
+            None
+        }
+    };
+
+    let bytes = run_ffmpeg("00:00:01").or_else(|| run_ffmpeg("00:00:00"))?;
+    image::load_from_memory(&bytes).ok()
 }
 
 pub struct FileManagerApp {
@@ -440,6 +608,8 @@ pub struct FileManagerApp {
 
     clipboard: Option<FileClipboard>,
     modal: Option<ActiveModal>,
+    undo_stack: Vec<UndoEntry>,
+    show_undo_toast: bool,
     status_message: String,
     status_is_error: bool,
 
@@ -452,16 +622,33 @@ pub struct FileManagerApp {
     dir_size_tx: Sender<PathBuf>,
     dir_size_rx: Receiver<(PathBuf, u64)>,
 
+    thumb_cache: HashMap<PathBuf, egui::TextureHandle>,
+    thumb_requested: HashSet<PathBuf>,
+    thumb_tx: Sender<PathBuf>,
+    thumb_rx: Receiver<(PathBuf, egui::ColorImage)>,
+    view_mode: ActiveViewMode,
+
     tabs_width: f32,
     pinned_height: f32,
     name_col_width: f32,
+    thumb_size: f32,
     window_prefs: WindowPrefs,
     path_sorts: HashMap<PathBuf, (SortBy, SortOrder)>,
+    path_views: HashMap<PathBuf, ActiveViewMode>,
 
     drag_payload: Option<Vec<PathBuf>>,
     marquee_start: Option<egui::Pos2>,
     marquee_button: Option<egui::PointerButton>,
-    tab_search: String,
+
+    last_auto_check: std::time::Instant,
+    last_dir_mtime: Option<std::time::SystemTime>,
+    archive_rx: Option<Receiver<Result<ArchiveJobResult, String>>>,
+    transfer_rx: Option<Receiver<Result<TransferJobResult, String>>>,
+    task_progress_rx: Option<Receiver<TaskProgress>>,
+    task_progress: Option<TaskProgress>,
+    update_available: Option<UpdateInfo>,
+    update_check_rx: Option<Receiver<(bool, Result<Option<UpdateInfo>, String>)>>,
+    update_download_rx: Option<Receiver<Result<PathBuf, String>>>,
 }
 
 impl FileManagerApp {
@@ -497,8 +684,10 @@ impl FileManagerApp {
                 tabs_width: 150.0,
                 pinned_height: 48.0,
                 name_col_width: 320.0,
+                thumb_size: 132.0,
                 window: WindowPrefs::default(),
                 path_sorts: HashMap::new(),
+                path_views: HashMap::new(),
             });
         let tabs = session.tabs;
         let active_tab = session.active_tab;
@@ -509,6 +698,11 @@ impl FileManagerApp {
             .get(&initial_path)
             .copied()
             .unwrap_or((SortBy::Name, SortOrder::Asc));
+        let init_view_mode = session
+            .path_views
+            .get(&initial_path)
+            .copied()
+            .unwrap_or(ActiveViewMode::Details);
 
         let (dir_size_tx, worker_rx) = mpsc::channel::<PathBuf>();
         let (worker_tx, dir_size_rx) = mpsc::channel::<(PathBuf, u64)>();
@@ -517,6 +711,38 @@ impl FileManagerApp {
                 let sz = compute_dir_size(&dir);
                 if worker_tx.send((dir, sz)).is_err() {
                     break;
+                }
+            }
+        });
+
+        let (thumb_tx, thumb_worker_rx) = mpsc::channel::<PathBuf>();
+        let (thumb_worker_tx, thumb_rx) = mpsc::channel::<(PathBuf, egui::ColorImage)>();
+        std::thread::spawn(move || {
+            while let Ok(path) = thumb_worker_rx.recv() {
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                let dyn_img = if is_video_ext(&ext) {
+                    extract_video_thumbnail(&path)
+                } else {
+                    let too_big = std::fs::metadata(&path)
+                        .is_ok_and(|m| m.len() > 30 * 1024 * 1024);
+                    if too_big {
+                        None
+                    } else {
+                        image::open(&path).ok().map(|img| img.thumbnail(280, 280))
+                    }
+                };
+                if let Some(thumb) = dyn_img {
+                    let rgba = thumb.to_rgba8();
+                    let size = [rgba.width() as usize, rgba.height() as usize];
+                    let color_img =
+                        egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                    if thumb_worker_tx.send((path, color_img)).is_err() {
+                        break;
+                    }
                 }
             }
         });
@@ -535,6 +761,8 @@ impl FileManagerApp {
             scroll_to_selected: false,
             clipboard: None,
             modal: None,
+            undo_stack: Vec::new(),
+            show_undo_toast: false,
             status_message: "Ready".to_string(),
             status_is_error: false,
             search_gen: 0,
@@ -544,18 +772,34 @@ impl FileManagerApp {
             folder_size_requested: HashSet::new(),
             dir_size_tx,
             dir_size_rx,
+            thumb_cache: HashMap::new(),
+            thumb_requested: HashSet::new(),
+            thumb_tx,
+            thumb_rx,
+            view_mode: init_view_mode,
             tabs_width: session.tabs_width,
             pinned_height: session.pinned_height,
             name_col_width: session.name_col_width,
+            thumb_size: session.thumb_size,
             window_prefs: session.window,
             path_sorts: session.path_sorts,
+            path_views: session.path_views,
             drag_payload: None,
             marquee_start: None,
             marquee_button: None,
-            tab_search: String::new(),
+            last_auto_check: std::time::Instant::now(),
+            last_dir_mtime: None,
+            archive_rx: None,
+            transfer_rx: None,
+            task_progress_rx: None,
+            task_progress: None,
+            update_available: None,
+            update_check_rx: None,
+            update_download_rx: None,
         };
 
         app.reload_active_tab();
+        app.start_update_check(cc.egui_ctx.clone(), false);
         app
     }
 
@@ -576,20 +820,29 @@ impl FileManagerApp {
                 self.tabs_width,
                 self.pinned_height,
                 self.name_col_width,
+                self.thumb_size,
                 &self.window_prefs,
                 &self.path_sorts,
+                &self.path_views,
             );
         }
     }
 
     fn apply_sort_for_current_path(&mut self) {
+        let cur = &self.tabs[self.active_tab].current_path;
         let (by, ord) = self
             .path_sorts
-            .get(&self.tab().current_path)
+            .get(cur)
             .copied()
             .unwrap_or((SortBy::Name, SortOrder::Asc));
+        let view = self
+            .path_views
+            .get(cur)
+            .copied()
+            .unwrap_or(ActiveViewMode::Details);
         self.sort_by = by;
         self.sort_order = ord;
+        self.view_mode = view;
     }
 
     fn set_status(&mut self, msg: impl Into<String>, is_error: bool) {
@@ -653,20 +906,11 @@ impl FileManagerApp {
             return;
         }
         let active_id = self.tabs[self.active_tab].id;
-        let was_pinned = self.tabs[idx].pinned;
         let mut tab = self.tabs.remove(idx);
+        tab.pinned = !tab.pinned;
 
-        // App allows at most one pinned tab at a time.
-        for t in &mut self.tabs {
-            t.pinned = false;
-        }
-        tab.pinned = !was_pinned;
-
-        if tab.pinned {
-            self.tabs.insert(0, tab);
-        } else {
-            self.tabs.insert(0, tab);
-        }
+        let insert_at = self.tabs.iter().filter(|t| t.pinned).count();
+        self.tabs.insert(insert_at, tab);
 
         if let Some(new_active) = self.tabs.iter().position(|t| t.id == active_id) {
             self.active_tab = new_active;
@@ -817,6 +1061,9 @@ impl FileManagerApp {
 
     fn reload_active_tab(&mut self) {
         self.apply_sort_for_current_path();
+        self.last_dir_mtime = std::fs::metadata(&self.tab().current_path)
+            .and_then(|m| m.modified())
+            .ok();
         let show_hidden = self.show_hidden;
         let sort_by = self.sort_by;
         let sort_order = self.sort_order;
@@ -940,12 +1187,189 @@ impl FileManagerApp {
         }
     }
 
+    fn start_update_check(&mut self, ctx: egui::Context, manual: bool) {
+        if self.update_check_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.update_check_rx = Some(rx);
+        if manual {
+            self.set_status("Checking for updates...", false);
+        }
+        std::thread::spawn(move || {
+            let res = fs_ops::check_github_update(env!("CARGO_PKG_VERSION"));
+            let _ = tx.send((manual, res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_extract(
+        &mut self,
+        ctx: &egui::Context,
+        archive: PathBuf,
+        into_subfolder: bool,
+        replace: Option<bool>,
+    ) {
+        if replace.is_none() {
+            match fs_ops::find_extract_conflicts(&archive, into_subfolder) {
+                Ok(conflicts) if !conflicts.is_empty() => {
+                    self.modal = Some(ActiveModal::ReplaceConfirm {
+                        kind: ReplaceKind::Extract {
+                            archive,
+                            into_subfolder,
+                        },
+                        conflicts,
+                    });
+                    return;
+                }
+                Err(e) => {
+                    self.set_status(e, true);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let do_replace = replace.unwrap_or(false);
+        let (tx, rx) = mpsc::channel();
+        let (ptx, prx) = mpsc::channel();
+        self.archive_rx = Some(rx);
+        self.task_progress_rx = Some(prx);
+        self.task_progress = Some(TaskProgress {
+            label: "Unzipping".to_string(),
+            done: 0,
+            total: 0,
+            current_item: archive
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("archive")
+                .to_string(),
+        });
+        self.set_status("Unzipping...", false);
+        let ctx_rep = ctx.clone();
+        std::thread::spawn(move || {
+            let res =
+                fs_ops::extract_archive_with_progress(&archive, into_subfolder, do_replace, Some(&ptx))
+                    .map(|outcome| {
+                        let msg = if into_subfolder {
+                            let name = outcome
+                                .dest_dir
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("folder");
+                            format!("Extracted to '{name}'")
+                        } else {
+                            "Extracted archive".to_string()
+                        };
+                        ArchiveJobResult::Extracted {
+                            msg,
+                            created_paths: outcome.created_paths,
+                        }
+                    });
+            let _ = tx.send(res);
+            ctx_rep.request_repaint();
+        });
+    }
+
+    fn execute_transfer(
+        &mut self,
+        ctx: &egui::Context,
+        is_move: bool,
+        clear_clipboard: bool,
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        replace: Option<bool>,
+    ) {
+        let sources: Vec<PathBuf> = if is_move {
+            sources
+                .into_iter()
+                .filter(|s| s != &dest_dir && s.parent() != Some(dest_dir.as_path()))
+                .collect()
+        } else {
+            sources
+        };
+        if sources.is_empty() {
+            return;
+        }
+
+        // Same-folder copy should duplicate ("name (1)") rather than asking to replace a file with itself.
+        let same_folder_copy = !is_move
+            && sources
+                .iter()
+                .all(|s| s.parent() == Some(dest_dir.as_path()));
+        let effective_replace = if same_folder_copy {
+            Some(false)
+        } else {
+            replace
+        };
+
+        if effective_replace.is_none() {
+            let conflicts = fs_ops::find_conflicts(&sources, &dest_dir, is_move);
+            if !conflicts.is_empty() {
+                self.modal = Some(ActiveModal::ReplaceConfirm {
+                    kind: ReplaceKind::Transfer {
+                        is_move,
+                        clear_clipboard,
+                        sources,
+                        dest_dir,
+                    },
+                    conflicts,
+                });
+                return;
+            }
+        }
+
+        let do_replace = effective_replace.unwrap_or(false);
+        let expected_moves: Vec<(PathBuf, PathBuf)> = if is_move && !do_replace {
+            sources
+                .iter()
+                .filter_map(|s| {
+                    s.file_name()
+                        .map(|name| (s.clone(), dest_dir.join(name)))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let (tx, rx) = mpsc::channel();
+        let (ptx, prx) = mpsc::channel();
+        self.transfer_rx = Some(rx);
+        self.task_progress_rx = Some(prx);
+        self.task_progress = Some(TaskProgress {
+            label: if is_move { "Moving" } else { "Copying" }.to_string(),
+            done: 0,
+            total: sources.len(),
+            current_item: String::new(),
+        });
+        self.set_status(if is_move { "Moving..." } else { "Copying..." }, false);
+        let ctx_rep = ctx.clone();
+        std::thread::spawn(move || {
+            let res = if is_move {
+                fs_ops::move_items_with_progress(&sources, &dest_dir, do_replace, Some(&ptx))
+            } else {
+                fs_ops::copy_items_with_progress(&sources, &dest_dir, do_replace, Some(&ptx))
+            };
+            let out = res.map(|count| TransferJobResult {
+                is_move,
+                clear_clipboard,
+                count,
+                dest_dir,
+                expected_moves,
+            });
+            let _ = tx.send(out);
+            ctx_rep.request_repaint();
+        });
+    }
+
     fn handle_action(&mut self, ctx: &egui::Context, action: PendingAction) {
         match action {
             PendingAction::Navigate(p) => self.navigate_to(p),
             PendingAction::Open(p) => {
                 if p.is_dir() {
                     self.navigate_to(p);
+                } else if fs_ops::is_archive_file(&p) {
+                    let pos = ctx.pointer_interact_pos().or_else(|| ctx.pointer_latest_pos());
+                    self.modal = Some(ActiveModal::ExtractPrompt { archive: p, pos });
                 } else if let Err(e) = fs_ops::open_item(&p) {
                     self.set_status(e, true);
                 }
@@ -958,6 +1382,12 @@ impl FileManagerApp {
             PendingAction::Copy(paths) => {
                 if !paths.is_empty() {
                     let count = paths.len();
+                    let text = paths
+                        .iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    ctx.copy_text(text);
                     self.clipboard = Some(FileClipboard {
                         op: ClipboardOp::Copy,
                         paths,
@@ -968,6 +1398,12 @@ impl FileManagerApp {
             PendingAction::Cut(paths) => {
                 if !paths.is_empty() {
                     let count = paths.len();
+                    let text = paths
+                        .iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    ctx.copy_text(text);
                     self.clipboard = Some(FileClipboard {
                         op: ClipboardOp::Cut,
                         paths,
@@ -977,20 +1413,8 @@ impl FileManagerApp {
             }
             PendingAction::Paste(dest_dir) => {
                 if let Some(clip) = self.clipboard.clone() {
-                    let res = match clip.op {
-                        ClipboardOp::Copy => fs_ops::copy_items(&clip.paths, &dest_dir),
-                        ClipboardOp::Cut => fs_ops::move_items(&clip.paths, &dest_dir),
-                    };
-                    match res {
-                        Ok(n) => {
-                            if clip.op == ClipboardOp::Cut {
-                                self.clipboard = None;
-                            }
-                            self.reload_active_tab();
-                            self.set_status(format!("Pasted {n} item(s)"), false);
-                        }
-                        Err(e) => self.set_status(e, true),
-                    }
+                    let is_move = clip.op == ClipboardOp::Cut;
+                    self.execute_transfer(ctx, is_move, is_move, clip.paths, dest_dir, None);
                 }
             }
             PendingAction::StartRename(target) => {
@@ -1016,7 +1440,22 @@ impl FileManagerApp {
             }
             PendingAction::RequestTrash(targets) => {
                 if !targets.is_empty() {
-                    self.modal = Some(ActiveModal::ConfirmTrash { targets });
+                    match fs_ops::trash_items(&targets) {
+                        Ok(n) => {
+                            let tab = &mut self.tabs[self.active_tab];
+                            tab.selected.clear();
+                            let msg = format!("Moved {n} item(s) to Recycle Bin");
+                            self.undo_stack.push(UndoEntry {
+                                label: msg.clone(),
+                                action: UndoAction::Trash(targets),
+                                created_at: std::time::Instant::now(),
+                            });
+                            self.show_undo_toast = true;
+                            self.reload_active_tab();
+                            self.set_status(msg, false);
+                        }
+                        Err(e) => self.set_status(e, true),
+                    }
                 }
             }
             PendingAction::CopyPath(p) => {
@@ -1024,39 +1463,134 @@ impl FileManagerApp {
                 self.set_status("Copied path to clipboard", false);
             }
             PendingAction::MoveTo(sources, dest_dir) => {
-                let filtered: Vec<PathBuf> = sources
-                    .into_iter()
-                    .filter(|s| s != &dest_dir && s.parent() != Some(dest_dir.as_path()))
-                    .collect();
-                if !filtered.is_empty() {
-                    match fs_ops::move_items(&filtered, &dest_dir) {
-                        Ok(n) => {
-                            self.tabs[self.active_tab].selected.clear();
-                            self.reload_active_tab();
-                            self.set_status(
-                                format!("Moved {n} item(s) to {}", dest_dir.display()),
-                                false,
-                            );
-                        }
-                        Err(e) => self.set_status(e, true),
-                    }
-                }
+                self.execute_transfer(ctx, true, false, sources, dest_dir, None);
             }
             PendingAction::CopyTo(sources, dest_dir) => {
-                if !sources.is_empty() {
-                    match fs_ops::copy_items(&sources, &dest_dir) {
-                        Ok(n) => {
+                self.execute_transfer(ctx, false, false, sources, dest_dir, None);
+            }
+            PendingAction::Undo => {
+                if let Some(entry) = self.undo_stack.pop() {
+                    let res: Result<String, String> = match entry.action {
+                        UndoAction::Trash(paths) => restore_from_trash(&paths)
+                            .map(|n| format!("Restored {n} item(s) from Recycle Bin")),
+                        UndoAction::Move(pairs) => {
+                            let mut count = 0;
+                            let mut err = None;
+                            for (orig, moved) in pairs {
+                                if moved.exists() {
+                                    if let Some(parent) = orig.parent() {
+                                        if let Err(e) = fs_ops::move_items(&[moved], parent) {
+                                            err = Some(e);
+                                            break;
+                                        }
+                                        count += 1;
+                                    }
+                                }
+                            }
+                            if let Some(e) = err {
+                                Err(e)
+                            } else {
+                                Ok(format!("Undid move ({count} item(s))"))
+                            }
+                        }
+                        UndoAction::Rename { from, to } => {
+                            if let Some(orig_name) = from.file_name().and_then(|n| n.to_str()) {
+                                fs_ops::rename_item(&to, orig_name)
+                                    .map(|_| format!("Restored name '{orig_name}'"))
+                            } else {
+                                Err("Cannot restore original name".to_string())
+                            }
+                        }
+                        UndoAction::Extract(paths) => {
+                            let existing: Vec<PathBuf> =
+                                paths.into_iter().filter(|p| p.exists()).collect();
+                            if existing.is_empty() {
+                                Ok("Nothing to undo".to_string())
+                            } else {
+                                fs_ops::trash_items(&existing)
+                                    .map(|n| format!("Undid extract (moved {n} item(s) to Recycle Bin)"))
+                            }
+                        }
+                    };
+                    self.show_undo_toast = false;
+                    match res {
+                        Ok(msg) => {
                             self.reload_active_tab();
-                            self.set_status(
-                                format!("Copied {n} item(s) to {}", dest_dir.display()),
-                                false,
-                            );
+                            self.set_status(msg, false);
                         }
                         Err(e) => self.set_status(e, true),
                     }
                 }
             }
             PendingAction::Refresh => self.refresh_all(),
+            PendingAction::ShellVerb(p, verb) => {
+                fs_ops::invoke_shell_verb(&p, verb);
+                self.set_status(format!("Running '{verb}'..."), false);
+            }
+            PendingAction::OpenInExplorer(p) => {
+                fs_ops::open_in_explorer(&p);
+            }
+            PendingAction::OpenInTerminal(p) => {
+                fs_ops::open_in_terminal(&p);
+            }
+            PendingAction::CompressToZip(sources) => {
+                let (tx, rx) = mpsc::channel();
+                let (ptx, prx) = mpsc::channel();
+                self.archive_rx = Some(rx);
+                self.task_progress_rx = Some(prx);
+                self.task_progress = Some(TaskProgress {
+                    label: "Zipping".to_string(),
+                    done: 0,
+                    total: 0,
+                    current_item: String::new(),
+                });
+                self.set_status("Zipping...", false);
+                let ctx_rep = ctx.clone();
+                std::thread::spawn(move || {
+                    let res = fs_ops::compress_to_zip_with_progress(&sources, Some(&ptx)).map(
+                        |zip_path| {
+                            let name = zip_path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("archive.zip");
+                            ArchiveJobResult::Compressed(format!("Created '{name}'"))
+                        },
+                    );
+                    let _ = tx.send(res);
+                    ctx_rep.request_repaint();
+                });
+            }
+            PendingAction::ExtractArchive {
+                archive,
+                into_subfolder,
+            } => {
+                self.start_extract(ctx, archive, into_subfolder, None);
+            }
+            PendingAction::CheckForUpdates => {
+                self.start_update_check(ctx.clone(), true);
+            }
+            PendingAction::DownloadUpdate(info) => {
+                if self.update_download_rx.is_some() {
+                    return;
+                }
+                let (tx, rx) = mpsc::channel();
+                let (ptx, prx) = mpsc::channel();
+                self.update_download_rx = Some(rx);
+                self.task_progress_rx = Some(prx);
+                self.task_progress = Some(TaskProgress {
+                    label: "Downloading update".to_string(),
+                    done: 0,
+                    total: (info.asset_size / 1024) as usize,
+                    current_item: info.asset_name.clone(),
+                });
+                self.set_status(format!("Downloading {}...", info.version), false);
+                let ctx_rep = ctx.clone();
+                std::thread::spawn(move || {
+                    let res = fs_ops::download_update_with_progress(&info, &ptx);
+                    let _ = tx.send(res);
+                    ctx_rep.request_repaint();
+                });
+            }
         }
     }
 
@@ -1070,6 +1604,7 @@ impl FileManagerApp {
         let mut close_active = false;
         let mut cycle_tab = 0isize;
         let mut filter_modified = false;
+        let mut thumb_zoom_delta = 0.0f32;
 
         ctx.input(|i| {
             let ctrl = i.modifiers.ctrl || i.modifiers.command;
@@ -1099,6 +1634,19 @@ impl FileManagerApp {
             }
             if ctrl && i.modifiers.shift && i.key_pressed(egui::Key::N) {
                 actions.push(PendingAction::StartNewFolder);
+            }
+            if self.view_mode == ActiveViewMode::Thumbnails && ctrl {
+                if i.key_pressed(egui::Key::Equals) || i.key_pressed(egui::Key::Plus) {
+                    thumb_zoom_delta += 20.0;
+                }
+                if i.key_pressed(egui::Key::Minus) {
+                    thumb_zoom_delta -= 20.0;
+                }
+                if i.smooth_scroll_delta.y > 0.0 || i.zoom_delta() > 1.01 {
+                    thumb_zoom_delta += 16.0;
+                } else if i.smooth_scroll_delta.y < 0.0 || i.zoom_delta() < 0.99 {
+                    thumb_zoom_delta -= 16.0;
+                }
             }
 
             if typing_in_text {
@@ -1149,17 +1697,27 @@ impl FileManagerApp {
                     self.go_up();
                 }
             }
-            if ctrl && i.key_pressed(egui::Key::C) && !self.tab().selected.is_empty() {
+            if ctrl && i.key_pressed(egui::Key::Z) && !self.undo_stack.is_empty() {
+                actions.push(PendingAction::Undo);
+            }
+            let copy_pressed = (ctrl && i.key_pressed(egui::Key::C))
+                || i.events.iter().any(|e| matches!(e, egui::Event::Copy));
+            let cut_pressed = (ctrl && i.key_pressed(egui::Key::X))
+                || i.events.iter().any(|e| matches!(e, egui::Event::Cut));
+            let paste_pressed = (ctrl && i.key_pressed(egui::Key::V))
+                || i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)));
+
+            if copy_pressed && !self.tab().selected.is_empty() {
                 actions.push(PendingAction::Copy(
                     self.tab().selected.iter().cloned().collect(),
                 ));
             }
-            if ctrl && i.key_pressed(egui::Key::X) && !self.tab().selected.is_empty() {
+            if cut_pressed && !self.tab().selected.is_empty() {
                 actions.push(PendingAction::Cut(
                     self.tab().selected.iter().cloned().collect(),
                 ));
             }
-            if ctrl && i.key_pressed(egui::Key::V) && self.clipboard.is_some() {
+            if paste_pressed && self.clipboard.is_some() {
                 actions.push(PendingAction::Paste(self.tab().current_path.clone()));
             }
             if !i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft) {
@@ -1260,6 +1818,10 @@ impl FileManagerApp {
             }
         });
 
+        if thumb_zoom_delta != 0.0 {
+            self.thumb_size = (self.thumb_size + thumb_zoom_delta).clamp(80.0, 320.0);
+            self.save_session();
+        }
         if filter_modified {
             self.reload_active_tab();
         }
@@ -1276,7 +1838,12 @@ impl FileManagerApp {
         }
     }
 
-    fn show_drives_card(&self, ui: &mut egui::Ui, actions: &mut Vec<PendingAction>) {
+    fn show_drives_card(
+        &self,
+        ui: &mut egui::Ui,
+        drop_target: &mut Option<PathBuf>,
+        actions: &mut Vec<PendingAction>,
+    ) {
         let cur_path = &self.tab().current_path;
         egui::Frame::NONE
             .fill(BG_SURFACE)
@@ -1365,6 +1932,17 @@ impl FileManagerApp {
                     let resp = ui
                         .interact(card_row.response.rect, row_id, egui::Sense::click())
                         .on_hover_text(tooltip);
+                    if self.drag_payload.is_some()
+                        && ui.rect_contains_pointer(card_row.response.rect)
+                    {
+                        ui.painter().rect_stroke(
+                            card_row.response.rect,
+                            4.0,
+                            egui::Stroke::new(1.5, egui::Color32::WHITE),
+                            egui::StrokeKind::Inside,
+                        );
+                        *drop_target = Some(drive.root.clone());
+                    }
                     if resp.clicked() {
                         actions.push(PendingAction::Navigate(drive.root.clone()));
                     }
@@ -1382,47 +1960,10 @@ impl FileManagerApp {
         drop_target: &mut Option<PathBuf>,
         actions: &mut Vec<PendingAction>,
     ) {
-        self.show_drives_card(ui, actions);
+        self.show_drives_card(ui, drop_target, actions);
         ui.add_space(6.0);
-
-        let mut enter_first_match = false;
-        ui.horizontal(|ui| {
-            let clear_w = if self.tab_search.is_empty() { 0.0 } else { 20.0 };
-            let edit_w = (ui.available_width() - clear_w).max(60.0);
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut self.tab_search)
-                    .hint_text("Search tabs...")
-                    .desired_width(edit_w),
-            );
-            if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                enter_first_match = true;
-            }
-            if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.tab_search.clear();
-            }
-            if !self.tab_search.is_empty() && ui.small_button("×").clicked() {
-                self.tab_search.clear();
-            }
-        });
-        ui.add_space(2.0);
         ui.separator();
         ui.add_space(2.0);
-
-        let tab_query = self.tab_search.clone();
-        let tab_matches = |tab: &TabState| -> bool {
-            if tab_query.trim().is_empty() {
-                return true;
-            }
-            let title = tab.title();
-            fuzzy_match(&tab_query, &title).is_some()
-                || fuzzy_match(&tab_query, &tab.current_path.to_string_lossy()).is_some()
-        };
-
-        if enter_first_match {
-            if let Some(first_idx) = self.tabs.iter().position(&tab_matches) {
-                self.switch_to_tab(first_idx);
-            }
-        }
 
         let mut switch_idx: Option<usize> = None;
         let mut close_idx: Option<usize> = None;
@@ -1430,7 +1971,14 @@ impl FileManagerApp {
         let mut close_others_idx: Option<usize> = None;
 
         let total_tabs = self.tabs.len();
-        let pinned_idx = self.tabs.iter().position(|t| t.pinned);
+        let pinned_indices: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.pinned)
+            .map(|(i, _)| i)
+            .collect();
+        let has_any_pinned = self.tabs.iter().any(|t| t.pinned);
 
         let drag_payload_ref = &self.drag_payload;
         let draw_tab = |ui: &mut egui::Ui,
@@ -1483,7 +2031,7 @@ impl FileManagerApp {
                         let name_job = highlighted_name_job(
                             "📁",
                             &title,
-                            &tab_query,
+                            "",
                             base_color,
                             is_active,
                         );
@@ -1504,7 +2052,7 @@ impl FileManagerApp {
                             let name_job = highlighted_name_job(
                                 "📁",
                                 &title,
-                                &tab_query,
+                                "",
                                 base_color,
                                 is_active,
                             );
@@ -1573,7 +2121,7 @@ impl FileManagerApp {
             });
 
             let is_drop_hover = drag_payload_ref.is_some()
-                && tab_resp.hovered()
+                && ui.rect_contains_pointer(tab_resp.rect)
                 && !drag_payload_ref
                     .as_ref()
                     .is_some_and(|srcs| srcs.contains(&tab.current_path));
@@ -1588,7 +2136,7 @@ impl FileManagerApp {
             }
         };
 
-        if let Some(p_idx) = pinned_idx {
+        if has_any_pinned {
             let avail_h = ui.available_height();
             let max_pin_h = (avail_h - 80.0).max(24.0);
             self.pinned_height = self.pinned_height.clamp(24.0, max_pin_h);
@@ -1597,16 +2145,24 @@ impl FileManagerApp {
                 egui::vec2(ui.available_width(), self.pinned_height),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
-                    draw_tab(
-                        ui,
-                        p_idx,
-                        &self.tabs[p_idx],
-                        &mut switch_idx,
-                        &mut close_idx,
-                        &mut pin_idx,
-                        &mut close_others_idx,
-                        drop_target,
-                    );
+                    egui::ScrollArea::vertical()
+                        .id_salt("pinned_tabs_scroll")
+                        .animated(false)
+                        .show(ui, |ui| {
+                            for p_idx in pinned_indices {
+                                draw_tab(
+                                    ui,
+                                    p_idx,
+                                    &self.tabs[p_idx],
+                                    &mut switch_idx,
+                                    &mut close_idx,
+                                    &mut pin_idx,
+                                    &mut close_others_idx,
+                                    drop_target,
+                                );
+                                ui.add_space(2.0);
+                            }
+                        });
                 },
             );
 
@@ -1647,7 +2203,7 @@ impl FileManagerApp {
             .animated(false)
             .show(ui, |ui| {
                 for (idx, tab) in self.tabs.iter().enumerate() {
-                    if tab.pinned || !tab_matches(tab) {
+                    if tab.pinned {
                         continue;
                     }
                     draw_tab(
@@ -1695,6 +2251,15 @@ impl FileManagerApp {
                 if new_tab_resp.clicked() {
                     open_new_tab = true;
                 }
+
+                // Middle-click empty area below tabs opens a new tab
+                let rem = ui.available_size();
+                if rem.y > 4.0 {
+                    let empty_resp = ui.allocate_response(rem, egui::Sense::click());
+                    if empty_resp.middle_clicked() {
+                        open_new_tab = true;
+                    }
+                }
             });
 
         if open_new_tab {
@@ -1715,13 +2280,46 @@ impl FileManagerApp {
         }
     }
 
-    fn draw_blue_divider(ui: &mut egui::Ui, div_xs: &mut Vec<f32>) {
+    fn draw_blue_divider(
+        ui: &mut egui::Ui,
+        div_xs: &mut Vec<f32>,
+        gate_rects: &[egui::Rect],
+    ) {
         let (rect, _) = ui.allocate_exact_size(
             egui::vec2(1.0, ui.available_height()),
             egui::Sense::hover(),
         );
-        ui.painter().rect_filled(rect, 0.0, ACCENT_BLUE);
-        div_xs.push(rect.center().x);
+        let div_x = rect.center().x;
+        div_xs.push(div_x);
+
+        let matching_gate = gate_rects.iter().rev().find(|g| {
+            g.right() <= div_x + 2.0
+                && div_x - g.right() < 40.0
+                && g.bottom() > rect.top()
+                && g.top() < rect.bottom()
+        });
+
+        let painter = ui.painter();
+        if let Some(gate) = matching_gate {
+            let cut_top = (gate.top() + 0.75).clamp(rect.top(), rect.bottom());
+            let cut_bottom = (gate.bottom() - 0.75).clamp(rect.top(), rect.bottom());
+            if cut_top > rect.top() {
+                painter.rect_filled(
+                    egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x, cut_top)),
+                    0.0,
+                    ACCENT_BLUE,
+                );
+            }
+            if rect.bottom() > cut_bottom {
+                painter.rect_filled(
+                    egui::Rect::from_min_max(egui::pos2(rect.min.x, cut_bottom), rect.max),
+                    0.0,
+                    ACCENT_BLUE,
+                );
+            }
+        } else {
+            painter.rect_filled(rect, 0.0, ACCENT_BLUE);
+        }
     }
 
     fn draw_path_gate_bridge(ui: &egui::Ui, row_rect: egui::Rect, div_x: f32) {
@@ -1929,14 +2527,16 @@ impl FileManagerApp {
                                 ui.painter().rect_filled(fill_rect, 1.0, fill_color);
                             }
 
-                            if is_active {
+                            if is_active && ui.is_rect_visible(frame_inner.response.rect) {
                                 gate_rects.push(frame_inner.response.rect);
                             }
                             let resp = ui
                                 .interact(frame_inner.response.rect, row_id, egui::Sense::click())
                                 .on_hover_text(&drive.label);
 
-                            if self.drag_payload.is_some() && resp.hovered() {
+                            if self.drag_payload.is_some()
+                                && ui.rect_contains_pointer(frame_inner.response.rect)
+                            {
                                 ui.painter().rect_stroke(
                                     frame_inner.response.rect,
                                     2.0,
@@ -1982,7 +2582,7 @@ impl FileManagerApp {
             .collect();
 
         for (idx, (dir_path, folders)) in cols.iter().enumerate() {
-            Self::draw_blue_divider(ui, div_xs);
+            Self::draw_blue_divider(ui, div_xs, gate_rects);
 
             let col_title = dir_path
                 .file_name()
@@ -2003,7 +2603,7 @@ impl FileManagerApp {
                 if resp.clicked() {
                     actions.push(PendingAction::Navigate(dir_path.clone()));
                 }
-                if self.drag_payload.is_some() && resp.hovered() {
+                if self.drag_payload.is_some() && ui.rect_contains_pointer(resp.rect) {
                     ui.painter().rect_stroke(
                         resp.rect,
                         2.0,
@@ -2015,8 +2615,10 @@ impl FileManagerApp {
                 continue;
             }
 
-            ui.allocate_ui_with_layout(
-                egui::vec2(width, ui.available_height()),
+            let col_avail_rect = ui.available_rect_before_wrap();
+            let mut item_drop_hit = false;
+            let col_out = ui.allocate_ui_with_layout(
+                egui::vec2(width, col_avail_rect.height()),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
@@ -2030,6 +2632,28 @@ impl FileManagerApp {
                     if col_bg.clicked() {
                         actions.push(PendingAction::Navigate(dir_path.clone()));
                     }
+                    let col_dir = dir_path.clone();
+                    col_bg.context_menu(|ui| {
+                        if self.clipboard.is_some()
+                            && ui.button(format!("Paste into {col_title}")).clicked()
+                        {
+                            actions.push(PendingAction::Paste(col_dir.clone()));
+                            ui.close();
+                        }
+                        if ui.button("Open in File Explorer").clicked() {
+                            actions.push(PendingAction::OpenInExplorer(col_dir.clone()));
+                            ui.close();
+                        }
+                        if ui.button("Open in Terminal").clicked() {
+                            actions.push(PendingAction::OpenInTerminal(col_dir.clone()));
+                            ui.close();
+                        }
+                        Self::show_gdrive_menu_items(ui, &col_dir, actions);
+                        if ui.button("Refresh (F5)").clicked() {
+                            actions.push(PendingAction::Refresh);
+                            ui.close();
+                        }
+                    });
 
                     ui.allocate_ui_with_layout(
                         egui::vec2(ui.available_width(), 22.0),
@@ -2110,10 +2734,24 @@ impl FileManagerApp {
                                     .show(ui, |ui| {
                                         ui.set_min_width(row_w);
                                         ui.set_max_width(row_w);
-                                        ui.add(egui::Label::new(name_job).truncate());
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 3.0;
+                                            if let Some((badge, color, tip)) =
+                                                sync_badge(item.sync_status)
+                                            {
+                                                ui.label(
+                                                    egui::RichText::new(badge)
+                                                        .size(11.0)
+                                                        .strong()
+                                                        .color(color),
+                                                )
+                                                .on_hover_text(tip);
+                                            }
+                                            ui.add(egui::Label::new(name_job).truncate());
+                                        });
                                     });
 
-                                if is_in_chain {
+                                if is_in_chain && ui.is_rect_visible(frame_inner.response.rect) {
                                     gate_rects.push(frame_inner.response.rect);
                                 }
 
@@ -2121,13 +2759,17 @@ impl FileManagerApp {
                                     .interact(
                                         frame_inner.response.rect,
                                         row_id,
-                                        egui::Sense::click(),
+                                        egui::Sense::click_and_drag(),
                                     )
                                     .on_hover_text(&item.name);
 
+                                if resp.drag_started_by(egui::PointerButton::Primary) {
+                                    self.drag_payload = Some(vec![item.path.clone()]);
+                                }
+
                                 let is_drop_hover = item.is_dir
                                     && self.drag_payload.is_some()
-                                    && resp.hovered()
+                                    && ui.rect_contains_pointer(frame_inner.response.rect)
                                     && !self
                                         .drag_payload
                                         .as_ref()
@@ -2140,6 +2782,7 @@ impl FileManagerApp {
                                         egui::StrokeKind::Inside,
                                     );
                                     *drop_target = Some(item.path.clone());
+                                    item_drop_hit = true;
                                 }
                                 if resp.clicked() {
                                     actions.push(PendingAction::Open(item.path.clone()));
@@ -2154,6 +2797,60 @@ impl FileManagerApp {
                         });
                 },
             );
+
+            let col_full_rect = egui::Rect::from_min_max(
+                egui::pos2(col_out.response.rect.left(), col_avail_rect.top()),
+                egui::pos2(col_out.response.rect.right(), col_avail_rect.bottom()),
+            );
+
+            if self.drag_payload.is_some()
+                && !item_drop_hit
+                && ui.rect_contains_pointer(col_full_rect)
+                && !self
+                    .drag_payload
+                    .as_ref()
+                    .is_some_and(|srcs| srcs.iter().any(|s| s.parent() == Some(dir_path.as_path())))
+            {
+                ui.painter().rect_stroke(
+                    col_full_rect,
+                    4.0,
+                    egui::Stroke::new(1.5, ACCENT_BLUE),
+                    egui::StrokeKind::Inside,
+                );
+                *drop_target = Some(dir_path.clone());
+            }
+        }
+    }
+
+    fn show_gdrive_menu_items(
+        ui: &mut egui::Ui,
+        target: &Path,
+        actions: &mut Vec<PendingAction>,
+    ) {
+        if !is_google_drive_path(target) {
+            return;
+        }
+        ui.separator();
+        if ui.button("Open with Google Drive").clicked() {
+            actions.push(PendingAction::ShellVerb(
+                target.to_path_buf(),
+                "Open with Google Drive",
+            ));
+            ui.close();
+        }
+        if ui.button("Copy link to clipboard").clicked() {
+            actions.push(PendingAction::ShellVerb(
+                target.to_path_buf(),
+                "Copy link to clipboard",
+            ));
+            ui.close();
+        }
+        if ui.button("Share with Google Drive").clicked() {
+            actions.push(PendingAction::ShellVerb(
+                target.to_path_buf(),
+                "Share with Google Drive",
+            ));
+            ui.close();
         }
     }
 
@@ -2167,6 +2864,24 @@ impl FileManagerApp {
         if ui.button("Open").clicked() {
             actions.push(PendingAction::Open(entry.path.clone()));
             ui.close();
+        }
+        if ui.button("Open in File Explorer").clicked() {
+            actions.push(PendingAction::OpenInExplorer(entry.path.clone()));
+            ui.close();
+        }
+        if ui.button("Open in Terminal").clicked() {
+            actions.push(PendingAction::OpenInTerminal(entry.path.clone()));
+            ui.close();
+        }
+        if ui.button("Send with Quick Share").clicked() {
+            actions.push(PendingAction::ShellVerb(
+                entry.path.clone(),
+                "Send with Quick Share",
+            ));
+            ui.close();
+        }
+        if entry.sync_status != CloudSyncStatus::None {
+            Self::show_gdrive_menu_items(ui, &entry.path, actions);
         }
         ui.separator();
         if ui.button("Copy (Ctrl+C)").clicked() {
@@ -2191,6 +2906,33 @@ impl FileManagerApp {
             ui.close();
         }
         ui.separator();
+        if ui.button("Compress to ZIP").clicked() {
+            actions.push(PendingAction::CompressToZip(targets.clone()));
+            ui.close();
+        }
+        if !entry.is_dir && fs_ops::is_archive_file(&entry.path) {
+            if ui.button("Extract Here").clicked() {
+                actions.push(PendingAction::ExtractArchive {
+                    archive: entry.path.clone(),
+                    into_subfolder: false,
+                });
+                ui.close();
+            }
+            let stem = entry
+                .path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Extracted");
+            if ui.button(format!("Extract to {stem}\\")).clicked() {
+                actions.push(PendingAction::ExtractArchive {
+                    archive: entry.path.clone(),
+                    into_subfolder: true,
+                });
+                ui.close();
+            }
+        }
+        ui.separator();
         if ui
             .button(egui::RichText::new("Move to Recycle Bin (Del)").color(egui::Color32::LIGHT_RED))
             .clicked()
@@ -2205,15 +2947,18 @@ impl FileManagerApp {
         ui: &mut egui::Ui,
         _details_w: f32,
         drop_target: &mut Option<PathBuf>,
+        gate_rects: &[egui::Rect],
         div_xs: &mut Vec<f32>,
         actions: &mut Vec<PendingAction>,
     ) {
-        Self::draw_blue_divider(ui, div_xs);
+        Self::draw_blue_divider(ui, div_xs, gate_rects);
 
-        let folder_title = self.tab().title();
+        let folder_title = self.tab().folder_name();
 
         let actual_details_w = (ui.available_width() - 8.0).max(220.0);
-        ui.allocate_ui_with_layout(
+        let details_avail_rect = ui.available_rect_before_wrap();
+        let mut details_subfolder_hit = false;
+        let details_out = ui.allocate_ui_with_layout(
             egui::vec2(actual_details_w, ui.available_height()),
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
@@ -2228,10 +2973,39 @@ impl FileManagerApp {
                         actions.push(PendingAction::Navigate(parent));
                     }
                 }
+                let active_dir = self.tab().current_path.clone();
+                details_bg.context_menu(|ui| {
+                    if self.clipboard.is_some() && ui.button("Paste here (Ctrl+V)").clicked() {
+                        actions.push(PendingAction::Paste(active_dir.clone()));
+                        ui.close();
+                    }
+                    if ui.button("New Folder (Ctrl+Shift+N)").clicked() {
+                        actions.push(PendingAction::StartNewFolder);
+                        ui.close();
+                    }
+                    if ui.button("New File").clicked() {
+                        actions.push(PendingAction::StartNewFile);
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Open in File Explorer").clicked() {
+                        actions.push(PendingAction::OpenInExplorer(active_dir.clone()));
+                        ui.close();
+                    }
+                    if ui.button("Open in Terminal").clicked() {
+                        actions.push(PendingAction::OpenInTerminal(active_dir.clone()));
+                        ui.close();
+                    }
+                    Self::show_gdrive_menu_items(ui, &active_dir, actions);
+                    if ui.button("Refresh (F5)").clicked() {
+                        actions.push(PendingAction::Refresh);
+                        ui.close();
+                    }
+                });
 
-                // Header: Folder name + compact filter
+                // Header: Folder name + view toggle + compact filter
                 ui.horizontal(|ui| {
-                    let title_max_w = (actual_details_w - 190.0).max(80.0);
+                    let title_max_w = (actual_details_w - 250.0).max(80.0);
                     ui.allocate_ui_with_layout(
                         egui::vec2(title_max_w, 22.0),
                         egui::Layout::left_to_right(egui::Align::Center),
@@ -2243,6 +3017,32 @@ impl FileManagerApp {
                                 )
                                 .truncate(),
                             );
+                            ui.add_space(6.0);
+                            let mut view_changed = false;
+                            if ui
+                                .selectable_label(self.view_mode == ActiveViewMode::Details, "≡")
+                                .on_hover_text("Details list view")
+                                .clicked()
+                            {
+                                self.view_mode = ActiveViewMode::Details;
+                                view_changed = true;
+                            }
+                            if ui
+                                .selectable_label(
+                                    self.view_mode == ActiveViewMode::Thumbnails,
+                                    "⊞",
+                                )
+                                .on_hover_text("Thumbnail grid view")
+                                .clicked()
+                            {
+                                self.view_mode = ActiveViewMode::Thumbnails;
+                                view_changed = true;
+                            }
+                            if view_changed {
+                                let cur = self.tab().current_path.clone();
+                                self.path_views.insert(cur, self.view_mode);
+                                self.save_session();
+                            }
                         },
                     );
 
@@ -2349,7 +3149,20 @@ impl FileManagerApp {
                 let max_name_w = (row_inner_w - mod_w - size_w - spacing - 8.0).max(140.0);
                 let name_w = self.name_col_width.clamp(140.0, max_name_w);
 
+                let sort_label = |sort_by: SortBy, sort_order: SortOrder, label: &str, col: SortBy| {
+                    let arrow = if sort_by == col {
+                        match sort_order {
+                            SortOrder::Asc => " ▲",
+                            SortOrder::Desc => " ▼",
+                        }
+                    } else {
+                        ""
+                    };
+                    format!("{label}{arrow}")
+                };
+
                 let mut save_col_width = false;
+                if self.view_mode == ActiveViewMode::Details {
                 ui.horizontal(|ui| {
                     ui.add_space(6.0);
                     let mut sort_hdr = |ui: &mut egui::Ui,
@@ -2357,14 +3170,7 @@ impl FileManagerApp {
                                         col: SortBy,
                                         width: f32,
                                         right_align: bool| {
-                        let arrow = if self.sort_by == col {
-                            match self.sort_order {
-                                SortOrder::Asc => " ▲",
-                                SortOrder::Desc => " ▼",
-                            }
-                        } else {
-                            ""
-                        };
+                        let text = sort_label(self.sort_by, self.sort_order, label, col);
                         let layout = if right_align {
                             egui::Layout::right_to_left(egui::Align::Center)
                         } else {
@@ -2376,7 +3182,7 @@ impl FileManagerApp {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        egui::RichText::new(format!("{label}{arrow}"))
+                                        egui::RichText::new(text)
                                             .size(11.5)
                                             .weak(),
                                     )
@@ -2428,6 +3234,34 @@ impl FileManagerApp {
                     sort_hdr(ui, "Modified", SortBy::Modified, mod_w, false);
                     sort_hdr(ui, "Size", SortBy::Size, size_w, true);
                 });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new("Sort:").size(11.5).weak());
+                        for (label, col) in [
+                            ("Name", SortBy::Name),
+                            ("Modified", SortBy::Modified),
+                            ("Size", SortBy::Size),
+                        ] {
+                            let text = sort_label(self.sort_by, self.sort_order, label, col);
+                            if ui
+                                .selectable_label(
+                                    self.sort_by == col,
+                                    egui::RichText::new(text).size(11.5),
+                                )
+                                .clicked()
+                            {
+                                if self.sort_by == col {
+                                    self.sort_order = self.sort_order.toggle();
+                                } else {
+                                    self.sort_by = col;
+                                    self.sort_order = SortOrder::Asc;
+                                }
+                                sort_changed = true;
+                            }
+                        }
+                    });
+                }
 
                 if save_col_width {
                     self.save_session();
@@ -2453,6 +3287,213 @@ impl FileManagerApp {
                     .id_salt("details_rows_scroll")
                     .animated(false)
                     .show(ui, |ui| {
+                        if self.view_mode == ActiveViewMode::Thumbnails {
+                            ui.set_min_width(row_inner_w);
+                            let tile_gap = 8.0f32;
+                            let cols = ((row_inner_w + tile_gap) / (self.thumb_size + tile_gap))
+                                .floor()
+                                .max(1.0) as usize;
+                            let tile_w = ((row_inner_w
+                                - tile_gap * (cols.saturating_sub(1) as f32))
+                                / cols as f32)
+                                .max(80.0);
+                            let thumb_box_h = (tile_w * 0.70).max(56.0);
+                            let icon_sz = (tile_w * 0.30).clamp(24.0, 72.0);
+
+                            for chunk in entries.chunks(cols) {
+                                ui.horizontal_top(|ui| {
+                                    ui.spacing_mut().item_spacing.x = tile_gap;
+                                    for entry in chunk {
+                                        let is_selected = selected_set.contains(&entry.path);
+                                        let tile_id =
+                                            ui.scope_id().with(("thumb_tile", &entry.path));
+                                        let is_hovered = ui
+                                            .ctx()
+                                            .read_response(tile_id)
+                                            .is_some_and(|r| r.hovered());
+
+                                        let bg = if is_selected {
+                                            CHROME_SELECTED_BG
+                                        } else if is_hovered {
+                                            BG_HOVER
+                                        } else {
+                                            BG_SURFACE
+                                        };
+                                        let stroke = if is_selected {
+                                            egui::Stroke::new(1.5, ACCENT_BLUE)
+                                        } else {
+                                            egui::Stroke::new(1.0, OUTLINE_SUBTLE)
+                                        };
+
+                                        let is_thumb_media = !entry.is_dir
+                                            && (matches!(
+                                                entry.extension.as_str(),
+                                                "png" | "jpg" | "jpeg"
+                                            ) || is_video_ext(&entry.extension));
+                                        if is_thumb_media
+                                            && !self.thumb_cache.contains_key(&entry.path)
+                                            && self.thumb_requested.insert(entry.path.clone())
+                                        {
+                                            let _ = self.thumb_tx.send(entry.path.clone());
+                                        }
+
+                                        let frame_inner = egui::Frame::NONE
+                                            .fill(bg)
+                                            .stroke(stroke)
+                                            .corner_radius(8.0)
+                                            .inner_margin(egui::Margin::same(6))
+                                            .show(ui, |ui| {
+                                                ui.set_min_width(tile_w - 12.0);
+                                                ui.set_max_width(tile_w - 12.0);
+                                                ui.vertical_centered(|ui| {
+                                                    ui.allocate_ui_with_layout(
+                                                        egui::vec2(tile_w - 12.0, thumb_box_h),
+                                                        egui::Layout::centered_and_justified(
+                                                            egui::Direction::LeftToRight,
+                                                        ),
+                                                        |ui| {
+                                                            if let Some(tex) =
+                                                                self.thumb_cache.get(&entry.path)
+                                                            {
+                                                                let tex_sz = tex.resolution_vec2();
+                                                                let max_w = tile_w - 14.0;
+                                                                let scale = (max_w / tex_sz.x)
+                                                                    .min(thumb_box_h / tex_sz.y);
+                                                                ui.image((
+                                                                    tex.id(),
+                                                                    tex_sz * scale,
+                                                                ));
+                                                            } else {
+                                                                ui.label(
+                                                                    egui::RichText::new(
+                                                                        entry_icon(entry),
+                                                                    )
+                                                                    .size(icon_sz),
+                                                                );
+                                                            }
+                                                        },
+                                                    );
+
+                                                    ui.add_space(4.0);
+                                                    let base_color = if is_selected {
+                                                        CHROME_SELECTED_FG
+                                                    } else if entry.is_hidden {
+                                                        TEXT_SECONDARY
+                                                    } else {
+                                                        TEXT_PRIMARY
+                                                    };
+                                                    let name_job = highlighted_name_job(
+                                                        "",
+                                                        &entry.name,
+                                                        &active_filter,
+                                                        base_color,
+                                                        is_selected,
+                                                    );
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                                        if let Some((badge, color, tip)) =
+                                                            sync_badge(entry.sync_status)
+                                                        {
+                                                            ui.label(
+                                                                egui::RichText::new(badge)
+                                                                    .size(11.0)
+                                                                    .strong()
+                                                                    .color(color),
+                                                            )
+                                                            .on_hover_text(tip);
+                                                        }
+                                                        ui.add(
+                                                            egui::Label::new(name_job).truncate(),
+                                                        );
+                                                    });
+                                                });
+                                            });
+
+                                        let tile_resp = ui.interact(
+                                            frame_inner.response.rect,
+                                            tile_id,
+                                            egui::Sense::click_and_drag(),
+                                        );
+                                        row_rects.push((
+                                            entry.path.clone(),
+                                            frame_inner.response.rect,
+                                        ));
+
+                                        if tile_resp
+                                            .drag_started_by(egui::PointerButton::Primary)
+                                            && self.marquee_start.is_none()
+                                        {
+                                            any_row_interacted = true;
+                                            let paths = if self
+                                                .tab()
+                                                .selected
+                                                .contains(&entry.path)
+                                                && !self.tab().selected.is_empty()
+                                            {
+                                                self.tab().selected.iter().cloned().collect()
+                                            } else {
+                                                let tab = &mut self.tabs[self.active_tab];
+                                                tab.selected.clear();
+                                                tab.selected.insert(entry.path.clone());
+                                                tab.last_clicked = Some(entry.path.clone());
+                                                vec![entry.path.clone()]
+                                            };
+                                            self.drag_payload = Some(paths);
+                                        }
+
+                                        if entry.is_dir
+                                            && self.drag_payload.is_some()
+                                            && ui.rect_contains_pointer(frame_inner.response.rect)
+                                            && !self
+                                                .drag_payload
+                                                .as_ref()
+                                                .is_some_and(|srcs| srcs.contains(&entry.path))
+                                        {
+                                            ui.painter().rect_stroke(
+                                                frame_inner.response.rect,
+                                                8.0,
+                                                egui::Stroke::new(1.5, egui::Color32::WHITE),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                            *drop_target = Some(entry.path.clone());
+                                            details_subfolder_hit = true;
+                                        }
+
+                                        if tile_resp.clicked() {
+                                            any_row_interacted = true;
+                                            let mods = ui.input(|i| i.modifiers);
+                                            if mods.ctrl || mods.command || mods.shift {
+                                                self.select_entry(entry, mods);
+                                            } else {
+                                                actions
+                                                    .push(PendingAction::Open(entry.path.clone()));
+                                            }
+                                        }
+                                        if tile_resp.middle_clicked() && entry.is_dir {
+                                            any_row_interacted = true;
+                                            actions.push(PendingAction::OpenInNewTab(
+                                                entry.path.clone(),
+                                            ));
+                                        }
+                                        if tile_resp.secondary_clicked() {
+                                            any_row_interacted = true;
+                                            if !self.tabs[self.active_tab]
+                                                .selected
+                                                .contains(&entry.path)
+                                            {
+                                                self.select_entry(entry, egui::Modifiers::NONE);
+                                            }
+                                        }
+                                        tile_resp.context_menu(|ui| {
+                                            self.show_entry_context_menu(ui, entry, actions);
+                                        });
+                                    }
+                                });
+                                ui.add_space(tile_gap);
+                            }
+                            return;
+                        }
+
                         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                         for (row_idx, entry) in entries.iter().enumerate() {
                             let is_selected = selected_set.contains(&entry.path);
@@ -2515,6 +3556,18 @@ impl FileManagerApp {
                                             |ui| {
                                                 ui.set_min_width(name_w);
                                                 ui.set_max_width(name_w);
+                                                ui.spacing_mut().item_spacing.x = 4.0;
+                                                if let Some((badge, color, tip)) =
+                                                    sync_badge(entry.sync_status)
+                                                {
+                                                    ui.label(
+                                                        egui::RichText::new(badge)
+                                                            .size(11.5)
+                                                            .strong()
+                                                            .color(color),
+                                                    )
+                                                    .on_hover_text(tip);
+                                                }
                                                 ui.add(
                                                     egui::Label::new(name_job).truncate(),
                                                 );
@@ -2581,7 +3634,7 @@ impl FileManagerApp {
 
                             if entry.is_dir
                                 && self.drag_payload.is_some()
-                                && row_resp.hovered()
+                                && ui.rect_contains_pointer(frame_inner.response.rect)
                                 && !self
                                     .drag_payload
                                     .as_ref()
@@ -2594,6 +3647,7 @@ impl FileManagerApp {
                                     egui::StrokeKind::Inside,
                                 );
                                 *drop_target = Some(entry.path.clone());
+                                details_subfolder_hit = true;
                             }
 
                             if self.scroll_to_selected
@@ -2615,6 +3669,15 @@ impl FileManagerApp {
                             if row_resp.middle_clicked() && entry.is_dir {
                                 any_row_interacted = true;
                                 actions.push(PendingAction::OpenInNewTab(entry.path.clone()));
+                            }
+                            if row_resp.secondary_clicked() {
+                                any_row_interacted = true;
+                                if !self.tabs[self.active_tab]
+                                    .selected
+                                    .contains(&entry.path)
+                                {
+                                    self.select_entry(entry, egui::Modifiers::NONE);
+                                }
                             }
                             row_resp.context_menu(|ui| {
                                 self.show_entry_context_menu(ui, entry, actions);
@@ -2694,6 +3757,28 @@ impl FileManagerApp {
                 }
             },
         );
+
+        let cur_dir = self.tab().current_path.clone();
+        let details_full_rect = egui::Rect::from_min_max(
+            egui::pos2(details_out.response.rect.left(), details_avail_rect.top()),
+            egui::pos2(details_out.response.rect.right(), details_avail_rect.bottom()),
+        );
+        if self.drag_payload.is_some()
+            && !details_subfolder_hit
+            && ui.rect_contains_pointer(details_full_rect)
+            && !self
+                .drag_payload
+                .as_ref()
+                .is_some_and(|srcs| srcs.iter().any(|s| s.parent() == Some(cur_dir.as_path())))
+        {
+            ui.painter().rect_stroke(
+                details_full_rect,
+                4.0,
+                egui::Stroke::new(1.5, ACCENT_BLUE),
+                egui::StrokeKind::Inside,
+            );
+            *drop_target = Some(cur_dir);
+        }
     }
 
     fn show_modals(&mut self, ctx: &egui::Context) {
@@ -2776,13 +3861,24 @@ impl FileManagerApp {
 
                         ui.horizontal(|ui| {
                             if ui.button("Rename").clicked() || enter {
+                                let orig = target.clone();
                                 match fs_ops::rename_item(target, input) {
                                     Ok(new_path) => {
                                         let tab = &mut self.tabs[self.active_tab];
                                         tab.selected.clear();
-                                        tab.selected.insert(new_path);
+                                        tab.selected.insert(new_path.clone());
+                                        let msg = format!("Renamed to '{input}'");
+                                        self.undo_stack.push(UndoEntry {
+                                            label: msg.clone(),
+                                            action: UndoAction::Rename {
+                                                from: orig,
+                                                to: new_path,
+                                            },
+                                            created_at: std::time::Instant::now(),
+                                        });
+                                        self.show_undo_toast = true;
                                         self.reload_active_tab();
-                                        self.set_status(format!("Renamed to '{input}'"), false);
+                                        self.set_status(msg, false);
                                     }
                                     Err(e) => self.set_status(e, true),
                                 }
@@ -2794,38 +3890,44 @@ impl FileManagerApp {
                         });
                     });
             }
-            ActiveModal::ConfirmTrash { targets } => {
-                egui::Window::new("Move to Recycle Bin")
+            ActiveModal::ReplaceConfirm { kind, conflicts } => {
+                let mut choice: Option<bool> = None;
+                egui::Window::new("Replace Existing Items?")
                     .collapsible(false)
                     .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                     .show(ctx, |ui| {
+                        let op_label = match kind {
+                            ReplaceKind::Transfer { is_move: true, .. } => "move",
+                            ReplaceKind::Transfer { is_move: false, .. } => "copy",
+                            ReplaceKind::Extract { .. } => "extract",
+                        };
                         ui.label(format!(
-                            "Move {} selected item(s) to the Windows Recycle Bin?",
-                            targets.len()
+                            "{} item(s) already exist in the destination ({op_label}):",
+                            conflicts.len()
                         ));
+                        ui.add_space(4.0);
+                        for name in conflicts.iter().take(5) {
+                            ui.label(format!("• {name}"));
+                        }
+                        if conflicts.len() > 5 {
+                            ui.label(format!("...and {} more", conflicts.len() - 5));
+                        }
+                        ui.add_space(8.0);
                         let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
-                        ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             if ui
                                 .button(
-                                    egui::RichText::new("Move to Recycle Bin")
+                                    egui::RichText::new("Replace")
                                         .color(egui::Color32::LIGHT_RED),
                                 )
                                 .clicked()
                             {
-                                match fs_ops::trash_items(targets) {
-                                    Ok(n) => {
-                                        let tab = &mut self.tabs[self.active_tab];
-                                        tab.selected.clear();
-                                        self.reload_active_tab();
-                                        self.set_status(
-                                            format!("Moved {n} item(s) to Recycle Bin"),
-                                            false,
-                                        );
-                                    }
-                                    Err(e) => self.set_status(e, true),
-                                }
+                                choice = Some(true);
+                                keep_open = false;
+                            }
+                            if ui.button("Keep Both").clicked() {
+                                choice = Some(false);
                                 keep_open = false;
                             }
                             if ui.button("Cancel").clicked() || esc {
@@ -2833,6 +3935,85 @@ impl FileManagerApp {
                             }
                         });
                     });
+                if let Some(replace) = choice {
+                    match kind {
+                        ReplaceKind::Transfer {
+                            is_move,
+                            clear_clipboard,
+                            sources,
+                            dest_dir,
+                        } => {
+                            self.execute_transfer(
+                                ctx,
+                                *is_move,
+                                *clear_clipboard,
+                                sources.clone(),
+                                dest_dir.clone(),
+                                Some(replace),
+                            );
+                        }
+                        ReplaceKind::Extract {
+                            archive,
+                            into_subfolder,
+                        } => {
+                            self.start_extract(
+                                ctx,
+                                archive.clone(),
+                                *into_subfolder,
+                                Some(replace),
+                            );
+                        }
+                    }
+                }
+            }
+            ActiveModal::ExtractPrompt { archive, pos } => {
+                let mut extract_choice: Option<bool> = None;
+                let stem = archive
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Extracted");
+                let mut win = egui::Window::new("extract_prompt_popup")
+                    .title_bar(false)
+                    .collapsible(false)
+                    .resizable(false)
+                    .constrain(true);
+                if let Some(p) = pos {
+                    win = win.fixed_pos(egui::pos2(p.x + 6.0, p.y + 6.0));
+                } else {
+                    win = win.anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]);
+                }
+                let win_resp = win.show(ctx, |ui| {
+                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        keep_open = false;
+                    }
+                    ui.vertical(|ui| {
+                        if ui.button("Extract Here").clicked() {
+                            extract_choice = Some(false);
+                            keep_open = false;
+                        }
+                        if ui.button(format!("Extract to {stem}\\")).clicked() {
+                            extract_choice = Some(true);
+                            keep_open = false;
+                        }
+                    });
+                });
+                if keep_open {
+                    if let Some(inner) = win_resp {
+                        let clicked_outside = ctx.input(|i| {
+                            (i.pointer.primary_pressed() || i.pointer.secondary_pressed())
+                                && i.pointer
+                                    .interact_pos()
+                                    .is_some_and(|p| !inner.response.rect.contains(p))
+                        });
+                        if clicked_outside {
+                            keep_open = false;
+                        }
+                    }
+                }
+                if let Some(into_subfolder) = extract_choice {
+                    self.start_extract(ctx, archive.clone(), into_subfolder, None);
+                }
             }
         }
 
@@ -2869,9 +4050,199 @@ impl eframe::App for FileManagerApp {
         while let Ok((dir, sz)) = self.dir_size_rx.try_recv() {
             self.folder_sizes.insert(dir, sz);
         }
-        if self.folder_sizes.len() < self.folder_size_requested.len() {
+        if let Some(prx) = &self.task_progress_rx {
+            while let Ok(prog) = prx.try_recv() {
+                self.task_progress = Some(prog);
+            }
+        }
+        if let Some(rx) = &self.archive_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.archive_rx = None;
+                    self.task_progress_rx = None;
+                    self.task_progress = None;
+                    match res {
+                        Ok(ArchiveJobResult::Compressed(msg)) => {
+                            self.reload_active_tab();
+                            self.set_status(msg, false);
+                        }
+                        Ok(ArchiveJobResult::Extracted { msg, created_paths }) => {
+                            if !created_paths.is_empty() {
+                                self.undo_stack.push(UndoEntry {
+                                    label: msg.clone(),
+                                    action: UndoAction::Extract(created_paths),
+                                    created_at: std::time::Instant::now(),
+                                });
+                                self.show_undo_toast = true;
+                            }
+                            self.reload_active_tab();
+                            self.set_status(msg, false);
+                        }
+                        Err(e) => self.set_status(e, true),
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.archive_rx = None;
+                    self.task_progress_rx = None;
+                    self.task_progress = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint();
+                }
+            }
+        }
+        if let Some(rx) = &self.update_check_rx {
+            match rx.try_recv() {
+                Ok((manual, res)) => {
+                    self.update_check_rx = None;
+                    match res {
+                        Ok(Some(info)) => {
+                            let ver = info.version.clone();
+                            self.update_available = Some(info);
+                            self.set_status(format!("Update {ver} available"), false);
+                        }
+                        Ok(None) => {
+                            self.update_available = None;
+                            if manual {
+                                self.set_status(
+                                    format!("Up to date (v{})", env!("CARGO_PKG_VERSION")),
+                                    false,
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            if manual {
+                                self.set_status(e, true);
+                            }
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.update_check_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint();
+                }
+            }
+        }
+        if let Some(rx) = &self.update_download_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.update_download_rx = None;
+                    self.task_progress_rx = None;
+                    self.task_progress = None;
+                    match res {
+                        Ok(downloaded) => match fs_ops::launch_downloaded_update(&downloaded) {
+                            Ok(()) => {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                            Err(e) => self.set_status(e, true),
+                        },
+                        Err(e) => self.set_status(e, true),
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.update_download_rx = None;
+                    self.task_progress_rx = None;
+                    self.task_progress = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint();
+                }
+            }
+        }
+        if let Some(rx) = &self.transfer_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.transfer_rx = None;
+                    self.task_progress_rx = None;
+                    self.task_progress = None;
+                    match res {
+                        Ok(done) => {
+                            if done.clear_clipboard {
+                                self.clipboard = None;
+                            }
+                            if done.is_move {
+                                self.tabs[self.active_tab].selected.clear();
+                                let msg = format!(
+                                    "Moved {} item(s) to {}",
+                                    done.count,
+                                    done.dest_dir.display()
+                                );
+                                if !done.expected_moves.is_empty() {
+                                    self.undo_stack.push(UndoEntry {
+                                        label: msg.clone(),
+                                        action: UndoAction::Move(done.expected_moves),
+                                        created_at: std::time::Instant::now(),
+                                    });
+                                    self.show_undo_toast = true;
+                                }
+                                self.reload_active_tab();
+                                self.set_status(msg, false);
+                            } else {
+                                self.reload_active_tab();
+                                self.set_status(
+                                    format!(
+                                        "Copied {} item(s) to {}",
+                                        done.count,
+                                        done.dest_dir.display()
+                                    ),
+                                    false,
+                                );
+                            }
+                        }
+                        Err(e) => self.set_status(e, true),
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.transfer_rx = None;
+                    self.task_progress_rx = None;
+                    self.task_progress = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint();
+                }
+            }
+        }
+        while let Ok((path, color_img)) = self.thumb_rx.try_recv() {
+            let tex = ctx.load_texture(
+                path.to_string_lossy().as_ref(),
+                color_img,
+                egui::TextureOptions::LINEAR,
+            );
+            self.thumb_cache.insert(path, tex);
+        }
+        if self.folder_sizes.len() < self.folder_size_requested.len()
+            || self.thumb_cache.len() < self.thumb_requested.len()
+        {
             ctx.request_repaint();
         }
+
+        // Fast lazy auto-refresh when files are added/removed/renamed externally
+        if !self.tab().recursive_search
+            && self.modal.is_none()
+            && self.last_auto_check.elapsed() >= std::time::Duration::from_millis(250)
+        {
+            self.last_auto_check = std::time::Instant::now();
+            let cur_mtime = std::fs::metadata(&self.tab().current_path)
+                .and_then(|m| m.modified())
+                .ok();
+            let any_syncing = self
+                .tab()
+                .entries
+                .iter()
+                .any(|e| e.sync_status == CloudSyncStatus::Syncing)
+                || self.tab().ancestor_columns.iter().any(|(_, items)| {
+                    items
+                        .iter()
+                        .any(|e| e.sync_status == CloudSyncStatus::Syncing)
+                });
+            if cur_mtime != self.last_dir_mtime || any_syncing {
+                self.last_dir_mtime = cur_mtime;
+                self.reload_active_tab();
+            }
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(300));
 
         let mut completed_search = None;
         if let Some(rx) = &self.search_rx {
@@ -2899,6 +4270,7 @@ impl eframe::App for FileManagerApp {
             .resizable(true)
             .default_size(self.tabs_width)
             .min_size(100.0)
+            .max_size(420.0)
             .frame(egui::Frame::side_top_panel(ui.style()).fill(BG_TABS))
             .show(ui, |ui| {
                 self.show_vertical_tabs(ui, &mut drop_target, &mut actions);
@@ -2913,16 +4285,47 @@ impl eframe::App for FileManagerApp {
 
         egui::Panel::bottom("status_bar").show(ui, |ui| {
             ui.horizontal(|ui| {
-                let status_color = if self.status_is_error {
-                    egui::Color32::LIGHT_RED
+                if let Some(prog) = &self.task_progress {
+                    let frac = if prog.total > 0 {
+                        (prog.done as f32 / prog.total as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .desired_width(110.0)
+                            .desired_height(12.0),
+                    );
+                    let count_str = if prog.total > 0 {
+                        format!("{} {}/{}", prog.label, prog.done, prog.total)
+                    } else {
+                        format!("{}...", prog.label)
+                    };
+                    let detail = if prog.current_item.is_empty() {
+                        count_str
+                    } else {
+                        format!("{count_str} — {}", prog.current_item)
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(detail)
+                                .size(11.5)
+                                .color(ACCENT_BLUE),
+                        )
+                        .truncate(),
+                    );
                 } else {
-                    ui.visuals().text_color()
-                };
-                ui.label(
-                    egui::RichText::new(&self.status_message)
-                        .size(11.5)
-                        .color(status_color),
-                );
+                    let status_color = if self.status_is_error {
+                        egui::Color32::LIGHT_RED
+                    } else {
+                        ui.visuals().text_color()
+                    };
+                    ui.label(
+                        egui::RichText::new(&self.status_message)
+                            .size(11.5)
+                            .color(status_color),
+                    );
+                }
 
                 let tab = self.tab();
                 if !tab.selected.is_empty() {
@@ -2955,6 +4358,75 @@ impl eframe::App for FileManagerApp {
                             .weak(),
                     );
                 }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.update_download_rx.is_some() {
+                        ui.label(
+                            egui::RichText::new("Downloading...")
+                                .size(11.5)
+                                .color(ACCENT_BLUE),
+                        );
+                    } else if let Some(info) = &self.update_available {
+                        if ui
+                            .button(
+                                egui::RichText::new(format!("Update {}", info.version))
+                                    .size(11.5)
+                                    .color(ACCENT_BLUE),
+                            )
+                            .on_hover_text(format!("Download and install {}", info.asset_name))
+                            .clicked()
+                        {
+                            actions.push(PendingAction::DownloadUpdate(info.clone()));
+                        }
+                    } else if self.update_check_rx.is_some() {
+                        ui.label(
+                            egui::RichText::new("Checking...")
+                                .size(11.5)
+                                .color(TEXT_SECONDARY),
+                        );
+                    } else if ui
+                        .small_button(
+                            egui::RichText::new("Check Update")
+                                .size(11.0)
+                                .color(TEXT_SECONDARY),
+                        )
+                        .on_hover_text(format!(
+                            "Current version v{} — check GitHub Releases",
+                            env!("CARGO_PKG_VERSION")
+                        ))
+                        .clicked()
+                    {
+                        actions.push(PendingAction::CheckForUpdates);
+                    }
+
+                    if self.show_undo_toast {
+                        if let Some(last_undo) = self.undo_stack.last() {
+                            if last_undo.created_at.elapsed() < std::time::Duration::from_secs(12) {
+                                ui.separator();
+                                if ui.small_button("×").clicked() {
+                                    self.show_undo_toast = false;
+                                }
+                                if ui
+                                    .button(
+                                        egui::RichText::new("Undo (Ctrl+Z)")
+                                            .size(11.5)
+                                            .color(ACCENT_BLUE),
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(PendingAction::Undo);
+                                }
+                                ui.label(
+                                    egui::RichText::new(&last_undo.label)
+                                        .size(11.5)
+                                        .color(TEXT_SECONDARY),
+                                );
+                            } else {
+                                self.show_undo_toast = false;
+                            }
+                        }
+                    }
+                });
             });
         });
 
@@ -3083,6 +4555,7 @@ impl eframe::App for FileManagerApp {
                         ui,
                         details_w,
                         &mut drop_target,
+                        &gate_rects,
                         &mut div_xs,
                         &mut actions,
                     );
@@ -3114,6 +4587,11 @@ impl eframe::App for FileManagerApp {
             let is_copy = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
             if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
                 let verb = if is_copy { "Copy" } else { "Move" };
+                let badge_bg = if is_copy {
+                    egui::Color32::from_rgb(30, 142, 62) // Green for Copy
+                } else {
+                    CHROME_BLUE_STRONG // Blue for Move
+                };
                 let text = format!("{verb} {} item(s)", payload.len());
                 let painter = ctx.layer_painter(egui::LayerId::new(
                     egui::Order::Tooltip,
@@ -3129,7 +4607,7 @@ impl eframe::App for FileManagerApp {
                     badge_pos,
                     galley.size() + egui::vec2(12.0, 6.0),
                 );
-                painter.rect_filled(rect, 6.0, CHROME_BLUE_STRONG);
+                painter.rect_filled(rect, 6.0, badge_bg);
                 painter.galley(badge_pos + egui::vec2(6.0, 3.0), galley, egui::Color32::WHITE);
             }
 
@@ -3176,13 +4654,31 @@ mod tests {
         };
         let mut sorts = HashMap::new();
         sorts.insert(dir_a.clone(), (SortBy::Modified, SortOrder::Desc));
-        save_session_to(&session_path, &tabs, 1, 210.0, 88.0, 360.0, &win, &sorts);
+        let mut views = HashMap::new();
+        views.insert(dir_a.clone(), ActiveViewMode::Thumbnails);
+        save_session_to(
+            &session_path,
+            &tabs,
+            1,
+            210.0,
+            88.0,
+            360.0,
+            180.0,
+            &win,
+            &sorts,
+            &views,
+        );
 
         let loaded = load_session_from(&session_path).unwrap();
         assert_eq!(loaded.active_tab, 1);
         assert_eq!(loaded.tabs_width, 210.0);
         assert_eq!(loaded.pinned_height, 88.0);
         assert_eq!(loaded.name_col_width, 360.0);
+        assert_eq!(loaded.thumb_size, 180.0);
+        assert_eq!(
+            loaded.path_views.get(&dir_a).copied(),
+            Some(ActiveViewMode::Thumbnails)
+        );
         assert!(!loaded.window.maximized);
         assert_eq!(loaded.window.size, [1400.0, 900.0]);
         assert_eq!(loaded.window.pos, Some([100.0, 80.0]));

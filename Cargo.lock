@@ -1618,6 +1618,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -2844,11 +2846,12 @@ dependencies = [
 
 [[package]]
 name = "rustdir"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "dirs",
  "eframe",
+ "image",
  "opener",
  "trash",
  "windows-sys 0.101.0",

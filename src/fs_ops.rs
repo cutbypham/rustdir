@@ -37,6 +37,14 @@ pub struct DriveInfo {
     pub total_bytes: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloudSyncStatus {
+    None,
+    Synced,
+    Syncing,
+    CloudOnly,
+}
+
 #[derive(Debug, Clone)]
 pub struct FileEntry {
     pub name: String,
@@ -46,6 +54,7 @@ pub struct FileEntry {
     pub size: u64,
     pub modified: Option<DateTime<Local>>,
     pub extension: String,
+    pub sync_status: CloudSyncStatus,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -349,20 +358,87 @@ pub fn search_dir_recursive(
                 .unwrap_or("")
                 .to_lowercase()
         };
-        results.push(FileEntry {
-            name: c.display_name,
-            path: c.path,
-            is_dir: c.is_dir,
-            is_hidden,
-            size,
-            modified,
-            extension,
-        });
+                results.push(FileEntry {
+                    name: c.display_name,
+                    path: c.path.clone(),
+                    is_dir: c.is_dir,
+                    is_hidden,
+                    size,
+                    modified,
+                    extension,
+                    sync_status: detect_cloud_sync(&c.path, &metadata),
+                });
     }
     results
 }
 
 
+
+pub fn is_google_drive_path(path: &Path) -> bool {
+    let path_str = path.to_string_lossy().to_lowercase();
+    path_str.contains("google drive")
+        || path_str.contains("goog_drive")
+        || path_str.contains("google_drive")
+        || path_str.contains("gdrive")
+        || path_str.contains("\\my drive")
+        || path_str.contains("\\shared drives")
+}
+
+#[cfg(windows)]
+fn detect_cloud_sync(path: &Path, metadata: &fs::Metadata) -> CloudSyncStatus {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
+    const FILE_ATTRIBUTE_PINNED: u32 = 0x0008_0000;
+    const FILE_ATTRIBUTE_UNPINNED: u32 = 0x0010_0000;
+    const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+    const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+
+    if !is_google_drive_path(path) {
+        return CloudSyncStatus::None;
+    }
+
+    let path_str = path.to_string_lossy().to_lowercase();
+
+    if path_str.ends_with(".gdoc")
+        || path_str.ends_with(".gsheet")
+        || path_str.ends_with(".gslides")
+        || path_str.ends_with(".gdraw")
+        || path_str.ends_with(".gmap")
+    {
+        return CloudSyncStatus::CloudOnly;
+    }
+
+    let attrs = metadata.file_attributes();
+    if (attrs
+        & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+            | FILE_ATTRIBUTE_RECALL_ON_OPEN
+            | FILE_ATTRIBUTE_OFFLINE))
+        != 0
+    {
+        return CloudSyncStatus::CloudOnly;
+    }
+    if (attrs & FILE_ATTRIBUTE_PINNED) != 0 {
+        return CloudSyncStatus::Synced;
+    }
+
+    if (attrs & FILE_ATTRIBUTE_UNPINNED) == 0 {
+        let recent = |t: std::io::Result<std::time::SystemTime>| {
+            t.ok()
+                .and_then(|st| st.elapsed().ok())
+                .is_some_and(|d| d < std::time::Duration::from_secs(5))
+        };
+        if recent(metadata.modified()) || recent(metadata.created()) {
+            return CloudSyncStatus::Syncing;
+        }
+        return CloudSyncStatus::Synced;
+    }
+    CloudSyncStatus::None
+}
+
+#[cfg(not(windows))]
+fn detect_cloud_sync(_path: &Path, _metadata: &fs::Metadata) -> CloudSyncStatus {
+    CloudSyncStatus::None
+}
 
 #[cfg(windows)]
 fn is_hidden_entry(path: &Path, metadata: &fs::Metadata) -> bool {
@@ -493,6 +569,7 @@ pub fn read_dir_entries(
                 .unwrap_or("")
                 .to_lowercase()
         };
+        let sync_status = detect_cloud_sync(&entry_path, &metadata);
         scored_entries.push((
             score,
             FileEntry {
@@ -503,6 +580,7 @@ pub fn read_dir_entries(
                 size,
                 modified,
                 extension,
+                sync_status,
             },
         ));
     }
@@ -593,37 +671,145 @@ fn unique_dest_path(dest_dir: &Path, file_name: &str) -> PathBuf {
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut dummy = 0;
+    copy_dir_recursive_with_progress(src, dst, &mut dummy, 0, None)
+}
+
+fn copy_dir_recursive_with_progress(
+    src: &Path,
+    dst: &Path,
+    done: &mut usize,
+    total: usize,
+    progress_tx: Option<&std::sync::mpsc::Sender<TaskProgress>>,
+) -> std::io::Result<()> {
     fs::create_dir_all(dst)?;
+    *done += 1;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let ty = entry.file_type()?;
-        let target = dst.join(entry.file_name());
+        let name = entry.file_name();
+        let target = dst.join(&name);
         if ty.is_dir() {
-            copy_dir_recursive(&entry.path(), &target)?;
+            copy_dir_recursive_with_progress(&entry.path(), &target, done, total, progress_tx)?;
         } else {
             fs::copy(entry.path(), &target)?;
+            *done += 1;
+            if let Some(tx) = progress_tx {
+                let _ = tx.send(TaskProgress {
+                    label: "Copying".to_string(),
+                    done: *done,
+                    total: total.max(*done),
+                    current_item: name.to_string_lossy().into_owned(),
+                });
+            }
         }
     }
     Ok(())
 }
 
+/// Returns the names of source items that already exist in `dest_dir`
+/// (excluding items whose parent is already `dest_dir` when moving).
+pub fn find_conflicts(sources: &[PathBuf], dest_dir: &Path, is_move: bool) -> Vec<String> {
+    let mut conflicts = Vec::new();
+    for src in sources {
+        if is_move && src.parent() == Some(dest_dir) {
+            continue;
+        }
+        let Some(name) = src.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if dest_dir.join(name).exists() {
+            conflicts.push(name.to_string());
+        }
+    }
+    conflicts
+}
+
+fn remove_existing_target(dst: &Path) -> Result<(), String> {
+    if !dst.exists() {
+        return Ok(());
+    }
+    if dst.is_dir() {
+        fs::remove_dir_all(dst)
+            .map_err(|e| format!("Failed to replace existing folder '{}': {e}", dst.display()))
+    } else {
+        fs::remove_file(dst)
+            .map_err(|e| format!("Failed to replace existing file '{}': {e}", dst.display()))
+    }
+}
+
+#[cfg(test)]
 pub fn copy_items(sources: &[PathBuf], dest_dir: &Path) -> Result<usize, String> {
+    copy_items_with_mode(sources, dest_dir, false)
+}
+
+#[cfg(test)]
+pub fn copy_items_with_mode(
+    sources: &[PathBuf],
+    dest_dir: &Path,
+    replace: bool,
+) -> Result<usize, String> {
+    copy_items_with_progress(sources, dest_dir, replace, None)
+}
+
+pub fn copy_items_with_progress(
+    sources: &[PathBuf],
+    dest_dir: &Path,
+    replace: bool,
+    progress_tx: Option<&std::sync::mpsc::Sender<TaskProgress>>,
+) -> Result<usize, String> {
+    let total: usize = if progress_tx.is_some() {
+        sources.iter().map(|s| count_entries_recursive(s)).sum()
+    } else {
+        0
+    };
+    let mut done = 0usize;
     let mut count = 0;
     for src in sources {
         let name = src
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| format!("Invalid path: {}", src.display()))?;
-        let dst = unique_dest_path(dest_dir, name);
+        let dst = if replace {
+            dest_dir.join(name)
+        } else {
+            unique_dest_path(dest_dir, name)
+        };
+        if src == &dst {
+            continue;
+        }
+        if let Some(tx) = progress_tx {
+            let _ = tx.send(TaskProgress {
+                label: "Copying".to_string(),
+                done,
+                total: total.max(done),
+                current_item: name.to_string(),
+            });
+        }
         if src.is_dir() {
             if dst.starts_with(src) {
                 return Err(format!("Cannot copy folder '{}' into itself", name));
             }
-            copy_dir_recursive(src, &dst)
+            if replace && dst.is_file() {
+                remove_existing_target(&dst)?;
+            }
+            copy_dir_recursive_with_progress(src, &dst, &mut done, total, progress_tx)
                 .map_err(|e| format!("Failed to copy '{}': {e}", src.display()))?;
         } else {
+            if replace && dst.is_dir() {
+                remove_existing_target(&dst)?;
+            }
             fs::copy(src, &dst)
                 .map_err(|e| format!("Failed to copy '{}': {e}", src.display()))?;
+            done += 1;
+            if let Some(tx) = progress_tx {
+                let _ = tx.send(TaskProgress {
+                    label: "Copying".to_string(),
+                    done,
+                    total: total.max(done),
+                    current_item: name.to_string(),
+                });
+            }
         }
         count += 1;
     }
@@ -631,6 +817,27 @@ pub fn copy_items(sources: &[PathBuf], dest_dir: &Path) -> Result<usize, String>
 }
 
 pub fn move_items(sources: &[PathBuf], dest_dir: &Path) -> Result<usize, String> {
+    move_items_with_mode(sources, dest_dir, false)
+}
+
+pub fn move_items_with_mode(
+    sources: &[PathBuf],
+    dest_dir: &Path,
+    replace: bool,
+) -> Result<usize, String> {
+    move_items_with_progress(sources, dest_dir, replace, None)
+}
+
+pub fn move_items_with_progress(
+    sources: &[PathBuf],
+    dest_dir: &Path,
+    replace: bool,
+    progress_tx: Option<&std::sync::mpsc::Sender<TaskProgress>>,
+) -> Result<usize, String> {
+    let total = sources
+        .iter()
+        .filter(|s| s.parent() != Some(dest_dir))
+        .count();
     let mut count = 0;
     for src in sources {
         if src.parent() == Some(dest_dir) {
@@ -640,9 +847,24 @@ pub fn move_items(sources: &[PathBuf], dest_dir: &Path) -> Result<usize, String>
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| format!("Invalid path: {}", src.display()))?;
-        let dst = unique_dest_path(dest_dir, name);
+        if let Some(tx) = progress_tx {
+            let _ = tx.send(TaskProgress {
+                label: "Moving".to_string(),
+                done: count,
+                total,
+                current_item: name.to_string(),
+            });
+        }
+        let dst = if replace {
+            dest_dir.join(name)
+        } else {
+            unique_dest_path(dest_dir, name)
+        };
         if src.is_dir() && dst.starts_with(src) {
             return Err(format!("Cannot move folder '{}' into itself", name));
+        }
+        if replace && dst.exists() {
+            remove_existing_target(&dst)?;
         }
 
         if fs::rename(src, &dst).is_err() {
@@ -660,6 +882,14 @@ pub fn move_items(sources: &[PathBuf], dest_dir: &Path) -> Result<usize, String>
             }
         }
         count += 1;
+        if let Some(tx) = progress_tx {
+            let _ = tx.send(TaskProgress {
+                label: "Moving".to_string(),
+                done: count,
+                total,
+                current_item: name.to_string(),
+            });
+        }
     }
     Ok(count)
 }
@@ -692,6 +922,404 @@ pub fn trash_items(paths: &[PathBuf]) -> Result<usize, String> {
     Ok(count)
 }
 
+#[cfg(windows)]
+pub fn restore_from_trash(original_paths: &[PathBuf]) -> Result<usize, String> {
+    if original_paths.is_empty() {
+        return Ok(0);
+    }
+    let items = trash::os_limited::list()
+        .map_err(|e| format!("Failed to read Recycle Bin: {e}"))?;
+    let wanted: std::collections::HashSet<PathBuf> = original_paths.iter().cloned().collect();
+    let mut to_restore = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    // Items are listed; pick the most recent match for each original path
+    for item in items.into_iter().rev() {
+        let orig = item.original_path();
+        if wanted.contains(&orig) && seen.insert(orig) {
+            to_restore.push(item);
+        }
+    }
+
+    if to_restore.is_empty() {
+        return Err("Item(s) not found in Recycle Bin".to_string());
+    }
+    let count = to_restore.len();
+    trash::os_limited::restore_all(to_restore)
+        .map_err(|e| format!("Failed to restore from Recycle Bin: {e}"))?;
+    Ok(count)
+}
+
+#[cfg(not(windows))]
+pub fn restore_from_trash(_original_paths: &[PathBuf]) -> Result<usize, String> {
+    Err("Undo Recycle Bin is only supported on Windows".to_string())
+}
+
+pub fn is_archive_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "zip" | "7z" | "tar" | "gz" | "tgz"
+            )
+        })
+}
+
+#[derive(Debug, Clone)]
+pub struct TaskProgress {
+    pub label: String,
+    pub done: usize,
+    pub total: usize,
+    pub current_item: String,
+}
+
+fn count_entries_recursive(path: &Path) -> usize {
+    if !path.is_dir() {
+        return 1;
+    }
+    let mut count = 1;
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            count += count_entries_recursive(&entry.path());
+        }
+    }
+    count
+}
+
+fn run_tar_with_progress(
+    mut cmd: std::process::Command,
+    label: &str,
+    total: usize,
+    progress_tx: Option<&std::sync::mpsc::Sender<TaskProgress>>,
+    fallback_err: &str,
+) -> Result<(), String> {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    cmd.stdout(Stdio::null()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to run tar: {e}"))?;
+
+    let mut done = 0usize;
+    let mut last_lines = Vec::new();
+    if let Some(stderr) = child.stderr.take() {
+        let reader = BufReader::new(stderr);
+        for line in reader.lines().map_while(Result::ok) {
+            let trimmed = line.trim().to_string();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if last_lines.len() >= 4 {
+                last_lines.remove(0);
+            }
+            last_lines.push(trimmed.clone());
+
+            let item = trimmed
+                .strip_prefix("a ")
+                .or_else(|| trimmed.strip_prefix("x "))
+                .unwrap_or(&trimmed)
+                .to_string();
+            done += 1;
+            if let Some(tx) = progress_tx {
+                let _ = tx.send(TaskProgress {
+                    label: label.to_string(),
+                    done,
+                    total: total.max(done),
+                    current_item: item,
+                });
+            }
+        }
+    }
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("Failed waiting for tar: {e}"))?;
+    if !status.success() {
+        let err = last_lines.join(" | ");
+        return Err(if err.is_empty() {
+            fallback_err.to_string()
+        } else {
+            format!("{fallback_err}: {err}")
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub fn compress_to_zip(sources: &[PathBuf]) -> Result<PathBuf, String> {
+    compress_to_zip_with_progress(sources, None)
+}
+
+pub fn compress_to_zip_with_progress(
+    sources: &[PathBuf],
+    progress_tx: Option<&std::sync::mpsc::Sender<TaskProgress>>,
+) -> Result<PathBuf, String> {
+    let first = sources
+        .first()
+        .ok_or_else(|| "No items selected to compress".to_string())?;
+    let parent = first
+        .parent()
+        .ok_or_else(|| "Cannot determine destination folder".to_string())?;
+
+    let stem = if sources.len() == 1 {
+        let s = if first.is_dir() {
+            first.file_name()
+        } else {
+            first.file_stem()
+        };
+        s.and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Archive")
+    } else {
+        parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Archive")
+    };
+
+    let total: usize = if progress_tx.is_some() {
+        sources.iter().map(|s| count_entries_recursive(s)).sum()
+    } else {
+        0
+    };
+    if let Some(tx) = progress_tx {
+        let _ = tx.send(TaskProgress {
+            label: "Zipping".to_string(),
+            done: 0,
+            total,
+            current_item: format!("{stem}.zip"),
+        });
+    }
+
+    let dest_zip = unique_dest_path(parent, &format!("{stem}.zip"));
+    let mut cmd = std::process::Command::new("tar");
+    cmd.arg("-a").arg("-c").arg("-v").arg("-f").arg(&dest_zip);
+    for src in sources {
+        let Some(src_parent) = src.parent() else {
+            continue;
+        };
+        let Some(name) = src.file_name() else {
+            continue;
+        };
+        cmd.arg("-C").arg(src_parent).arg(name);
+    }
+    run_tar_with_progress(cmd, "Zipping", total, progress_tx, "Failed to compress to ZIP")?;
+    Ok(dest_zip)
+}
+
+pub struct ExtractOutcome {
+    pub dest_dir: PathBuf,
+    pub created_paths: Vec<PathBuf>,
+}
+
+fn list_archive_raw(archive: &Path) -> Vec<String> {
+    let mut cmd = std::process::Command::new("tar");
+    cmd.arg("-tf").arg(archive);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let Ok(out) = cmd.output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+fn run_tar_extract(
+    archive: &Path,
+    dest_dir: &Path,
+    total: usize,
+    progress_tx: Option<&std::sync::mpsc::Sender<TaskProgress>>,
+) -> Result<(), String> {
+    let mut cmd = std::process::Command::new("tar");
+    cmd.arg("-xvf").arg(archive).arg("-C").arg(dest_dir);
+    run_tar_with_progress(
+        cmd,
+        "Unzipping",
+        total,
+        progress_tx,
+        "Failed to extract archive",
+    )
+}
+
+pub fn find_extract_conflicts(archive: &Path, into_subfolder: bool) -> Result<Vec<String>, String> {
+    let parent = archive
+        .parent()
+        .ok_or_else(|| "Cannot determine destination folder".to_string())?;
+    if into_subfolder {
+        let stem = archive
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Extracted");
+        if parent.join(stem).exists() {
+            return Ok(vec![stem.to_string()]);
+        }
+        return Ok(Vec::new());
+    }
+
+    let mut cmd = std::process::Command::new("tar");
+    cmd.arg("-tf").arg(archive);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Failed to inspect archive: {e}"))?;
+    if !out.status.success() {
+        return Ok(Vec::new());
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut conflicts = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let trimmed = line.trim().trim_start_matches("./").trim_start_matches(".\\");
+        let top = trimmed.split(['/', '\\']).next().unwrap_or("");
+        if top.is_empty() || !seen.insert(top.to_string()) {
+            continue;
+        }
+        if parent.join(top).exists() {
+            conflicts.push(top.to_string());
+        }
+    }
+    Ok(conflicts)
+}
+
+#[cfg(test)]
+pub fn extract_archive(
+    archive: &Path,
+    into_subfolder: bool,
+    replace: bool,
+) -> Result<ExtractOutcome, String> {
+    extract_archive_with_progress(archive, into_subfolder, replace, None)
+}
+
+pub fn extract_archive_with_progress(
+    archive: &Path,
+    into_subfolder: bool,
+    replace: bool,
+    progress_tx: Option<&std::sync::mpsc::Sender<TaskProgress>>,
+) -> Result<ExtractOutcome, String> {
+    let parent = archive
+        .parent()
+        .ok_or_else(|| "Cannot determine destination folder".to_string())?;
+    let total = if progress_tx.is_some() {
+        list_archive_raw(archive).len()
+    } else {
+        0
+    };
+    if let Some(tx) = progress_tx {
+        let name = archive
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("archive")
+            .to_string();
+        let _ = tx.send(TaskProgress {
+            label: "Unzipping".to_string(),
+            done: 0,
+            total,
+            current_item: name,
+        });
+    }
+
+    if into_subfolder {
+        let stem = archive
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Extracted");
+        let dest_dir = if replace {
+            parent.join(stem)
+        } else {
+            unique_dest_path(parent, stem)
+        };
+        let existed = dest_dir.exists();
+        fs::create_dir_all(&dest_dir)
+            .map_err(|e| format!("Failed to create extraction folder: {e}"))?;
+        run_tar_extract(archive, &dest_dir, total, progress_tx)?;
+        let created_paths = if existed {
+            Vec::new()
+        } else {
+            vec![dest_dir.clone()]
+        };
+        return Ok(ExtractOutcome {
+            dest_dir,
+            created_paths,
+        });
+    }
+
+    if replace {
+        let before: std::collections::HashSet<PathBuf> = fs::read_dir(parent)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        run_tar_extract(archive, parent, total, progress_tx)?;
+        let created_paths = fs::read_dir(parent)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| !before.contains(p))
+            .collect();
+        return Ok(ExtractOutcome {
+            dest_dir: parent.to_path_buf(),
+            created_paths,
+        });
+    }
+
+    // Keep Both for "Extract Here": extract to a temporary sibling folder, then move with unique names.
+    let tmp_dir = unique_dest_path(parent, ".rustdir_extract_tmp");
+    fs::create_dir_all(&tmp_dir)
+        .map_err(|e| format!("Failed to create temporary extract folder: {e}"))?;
+    if let Err(e) = run_tar_extract(archive, &tmp_dir, total, progress_tx) {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(e);
+    }
+
+    let extracted_items: Vec<PathBuf> = fs::read_dir(&tmp_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    let mut created_paths = Vec::new();
+    for item in extracted_items {
+        if let Some(name) = item.file_name().and_then(|n| n.to_str()) {
+            let dst = unique_dest_path(parent, name);
+            if let Err(e) = move_items_with_mode(&[item], parent, false) {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                return Err(e);
+            }
+            created_paths.push(dst);
+        }
+    }
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    Ok(ExtractOutcome {
+        dest_dir: parent.to_path_buf(),
+        created_paths,
+    })
+}
+
 pub fn create_folder(parent: &Path, name: &str) -> Result<PathBuf, String> {
     let trimmed = name.trim();
     if trimmed.is_empty() || trimmed.contains(['\\', '/']) {
@@ -722,7 +1350,308 @@ pub fn open_item(path: &Path) -> Result<(), String> {
     opener::open(path).map_err(|e| format!("Failed to open '{}': {e}", path.display()))
 }
 
+#[cfg(windows)]
+pub fn invoke_shell_verb(path: &Path, verb_name: &str) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+    let Some(parent) = path.parent().map(|p| p.to_path_buf()) else {
+        return;
+    };
+    let Some(name) = path.file_name().and_then(|n| n.to_str()).map(|s| s.to_string()) else {
+        return;
+    };
+    let verb = verb_name.to_string();
+
+    std::thread::spawn(move || {
+        let dir_esc = parent.to_string_lossy().replace('\'', "''");
+        let name_esc = name.replace('\'', "''");
+        let verb_esc = verb.replace('\'', "''");
+        let script = format!(
+            "$sh = New-Object -ComObject Shell.Application; \
+             $ns = $sh.Namespace('{dir_esc}'); \
+             if ($ns) {{ \
+               $it = $ns.ParseName('{name_esc}'); \
+               if ($it) {{ \
+                 $v = $it.Verbs() | Where-Object {{ ($_.Name -replace '&','') -eq '{verb_esc}' }} | Select-Object -First 1; \
+                 if ($v) {{ $v.DoIt() }} \
+               }} \
+             }}"
+        );
+        let _ = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    });
+}
+
+#[cfg(not(windows))]
+pub fn invoke_shell_verb(_path: &Path, _verb_name: &str) {}
+
+#[cfg(windows)]
+pub fn open_in_explorer(path: &Path) {
+    let arg = format!("/select,{}", path.display());
+    let _ = std::process::Command::new("explorer").arg(arg).spawn();
+}
+
+#[cfg(not(windows))]
+pub fn open_in_explorer(path: &Path) {
+    let _ = opener::open(path.parent().unwrap_or(path));
+}
+
+#[cfg(windows)]
+pub fn open_in_terminal(path: &Path) {
+    let dir = if path.is_dir() {
+        path
+    } else {
+        path.parent().unwrap_or(path)
+    };
+    if std::process::Command::new("wt")
+        .arg("-d")
+        .arg(dir)
+        .spawn()
+        .is_err()
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "powershell", "-NoExit", "-Command"])
+            .arg(format!("Set-Location '{}'", dir.display()))
+            .spawn();
+    }
+}
+
+#[cfg(not(windows))]
+pub fn open_in_terminal(_path: &Path) {}
+
+
+
+#[derive(Debug, Clone)]
+pub struct UpdateInfo {
+    pub version: String,
+    pub asset_name: String,
+    pub download_url: String,
+    pub asset_size: u64,
+}
+
+pub fn parse_semver(tag: &str) -> Option<(u64, u64, u64)> {
+    let clean = tag.trim().trim_start_matches(['v', 'V']);
+    let core = clean.split(['-', '+']).next().unwrap_or(clean);
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts
+        .next()
+        .and_then(|p| p.parse::<u64>().ok())
+        .unwrap_or(0);
+    Some((major, minor, patch))
+}
+
+pub fn is_newer_version(latest: &str, current: &str) -> bool {
+    match (parse_semver(latest), parse_semver(current)) {
+        (Some(l), Some(c)) => l > c,
+        _ => false,
+    }
+}
+
+pub fn check_github_update(current_version: &str) -> Result<Option<UpdateInfo>, String> {
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$headers = @{ 'User-Agent' = 'rustdir-updater' }
+$rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/cutbypham/rustdir/releases/latest' -Headers $headers -TimeoutSec 12
+$tag = [string]$rel.tag_name
+$asset = $rel.assets | Where-Object { $_.name -like '*-setup.exe' } | Select-Object -First 1
+if (-not $asset) { $asset = $rel.assets | Where-Object { $_.name -eq 'rustdir.exe' } | Select-Object -First 1 }
+if (-not $asset) { $asset = $rel.assets | Where-Object { $_.name -like '*.zip' } | Select-Object -First 1 }
+if ($asset) {
+  Write-Output "$tag|$($asset.name)|$($asset.browser_download_url)|$($asset.size)"
+} else {
+  Write-Output "$tag|||"
+}
+"#;
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Failed to check for updates: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            "Failed to reach GitHub Releases".to_string()
+        } else {
+            format!("Update check failed: {err}")
+        });
+    }
+
+    let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let parts: Vec<&str> = line.split('|').collect();
+    if parts.len() < 4 {
+        return Err("Unexpected response from GitHub Releases".to_string());
+    }
+    let tag = parts[0].trim();
+    let asset_name = parts[1].trim();
+    let download_url = parts[2].trim();
+    let asset_size = parts[3].trim().parse::<u64>().unwrap_or(0);
+
+    if !is_newer_version(tag, current_version) {
+        return Ok(None);
+    }
+    if download_url.is_empty() {
+        return Err(format!("Release {tag} has no Windows installer asset"));
+    }
+
+    Ok(Some(UpdateInfo {
+        version: tag.to_string(),
+        asset_name: asset_name.to_string(),
+        download_url: download_url.to_string(),
+        asset_size,
+    }))
+}
+
+pub fn download_update_with_progress(
+    info: &UpdateInfo,
+    progress_tx: &std::sync::mpsc::Sender<TaskProgress>,
+) -> Result<PathBuf, String> {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let dest = std::env::temp_dir().join(&info.asset_name);
+    let url_esc = info.download_url.replace('\'', "''");
+    let dest_esc = dest.to_string_lossy().replace('\'', "''");
+    let fallback_total = info.asset_size;
+
+    let script = format!(
+        r#"
+$ErrorActionPreference = 'Stop'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+Add-Type -AssemblyName System.Net.Http
+$client = New-Object System.Net.Http.HttpClient
+$client.DefaultRequestHeaders.UserAgent.ParseAdd('rustdir-updater')
+$resp = $client.GetAsync('{url_esc}', [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).Result
+$resp.EnsureSuccessStatusCode() | Out-Null
+$total = $resp.Content.Headers.ContentLength
+if (-not $total) {{ $total = {fallback_total} }}
+$inStream = $resp.Content.ReadAsStreamAsync().Result
+$outStream = [System.IO.File]::Create('{dest_esc}')
+$buf = New-Object byte[] 65536
+$done = [long]0
+$lastEmit = [long]0
+while (($read = $inStream.Read($buf, 0, $buf.Length)) -gt 0) {{
+  $outStream.Write($buf, 0, $read)
+  $done += $read
+  if (($done - $lastEmit) -ge 131072 -or ($total -gt 0 -and $done -ge $total)) {{
+    Write-Output "PROGRESS|$done|$total"
+    $lastEmit = $done
+  }}
+}}
+$outStream.Close()
+$inStream.Close()
+$client.Dispose()
+Write-Output "PROGRESS|$done|$total"
+"#
+    );
+
+    let _ = progress_tx.send(TaskProgress {
+        label: "Downloading update".to_string(),
+        done: 0,
+        total: (info.asset_size / 1024) as usize,
+        current_item: info.asset_name.clone(),
+    });
+
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to start download: {e}"))?;
+
+    if let Some(stdout) = child.stdout.take() {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            if let Some(rest) = line.trim().strip_prefix("PROGRESS|") {
+                let mut parts = rest.split('|');
+                let done_b = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                let total_b = parts
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(info.asset_size);
+                let done_kb = (done_b / 1024) as usize;
+                let total_kb = (total_b / 1024).max(done_b / 1024) as usize;
+                let done_mb = done_b as f64 / (1024.0 * 1024.0);
+                let total_mb = total_b as f64 / (1024.0 * 1024.0);
+                let detail = if total_b > 0 {
+                    format!("{} ({done_mb:.1}/{total_mb:.1} MB)", info.asset_name)
+                } else {
+                    format!("{} ({done_mb:.1} MB)", info.asset_name)
+                };
+                let _ = progress_tx.send(TaskProgress {
+                    label: "Downloading update".to_string(),
+                    done: done_kb,
+                    total: total_kb,
+                    current_item: detail,
+                });
+            }
+        }
+    }
+
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("Download interrupted: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            "Failed to download update".to_string()
+        } else {
+            format!("Download failed: {err}")
+        });
+    }
+    Ok(dest)
+}
+
+pub fn launch_downloaded_update(downloaded: &Path) -> Result<(), String> {
+    let name = downloaded
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if name.ends_with(".exe") && name.contains("setup") {
+        std::process::Command::new(downloaded)
+            .spawn()
+            .map_err(|e| format!("Failed to launch installer: {e}"))?;
+        return Ok(());
+    }
+    if name.ends_with(".exe") {
+        if let Ok(cur_exe) = std::env::current_exe() {
+            let src = downloaded.to_string_lossy();
+            let dst = cur_exe.to_string_lossy();
+            let batch = format!(
+                "ping 127.0.0.1 -n 2 >nul & move /y \"{src}\" \"{dst}\" & start \"\" \"{dst}\""
+            );
+            let mut cmd = std::process::Command::new("cmd");
+            cmd.args(["/C", &batch]);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            cmd.spawn()
+                .map_err(|e| format!("Failed to apply update: {e}"))?;
+            return Ok(());
+        }
+    }
+    opener::open(downloaded).map_err(|e| format!("Failed to open update: {e}"))
+}
 
 #[cfg(test)]
 mod tests {
@@ -829,5 +1758,71 @@ mod tests {
         assert_eq!(compute_dir_size(&sub), 250);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_replace_and_conflicts() {
+        let root = temp_test_dir("replace_conflicts");
+        let src_dir = create_folder(&root, "src").unwrap();
+        let dst_dir = create_folder(&root, "dst").unwrap();
+
+        let src_file = create_file(&src_dir, "dup.txt").unwrap();
+        fs::write(&src_file, b"new content").unwrap();
+        let dst_file = create_file(&dst_dir, "dup.txt").unwrap();
+        fs::write(&dst_file, b"old content").unwrap();
+
+        assert_eq!(
+            find_conflicts(std::slice::from_ref(&src_file), &dst_dir, false),
+            vec!["dup.txt".to_string()]
+        );
+
+        let copied = copy_items_with_mode(std::slice::from_ref(&src_file), &dst_dir, true).unwrap();
+        assert_eq!(copied, 1);
+        assert_eq!(fs::read_to_string(&dst_file).unwrap(), "new content");
+
+        fs::write(&src_file, b"moved content").unwrap();
+        let moved = move_items_with_mode(std::slice::from_ref(&src_file), &dst_dir, true).unwrap();
+        assert_eq!(moved, 1);
+        assert!(!src_file.exists());
+        assert_eq!(fs::read_to_string(&dst_file).unwrap(), "moved content");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_zip_and_unzip() {
+        let root = temp_test_dir("zip_unzip");
+        let f = create_file(&root, "hello.txt").unwrap();
+        fs::write(&f, b"zip payload").unwrap();
+
+        let zip_path = compress_to_zip(std::slice::from_ref(&f)).unwrap();
+        assert!(zip_path.exists());
+        assert!(is_archive_file(&zip_path));
+
+        let outcome = extract_archive(&zip_path, true, false).unwrap();
+        let extracted_file = outcome.dest_dir.join("hello.txt");
+        assert!(extracted_file.exists());
+        assert_eq!(fs::read_to_string(&extracted_file).unwrap(), "zip payload");
+        assert_eq!(outcome.created_paths, vec![outcome.dest_dir.clone()]);
+
+        // Conflict detection + Keep Both ("Extract Here" when hello.txt already exists)
+        let conflicts = find_extract_conflicts(&zip_path, false).unwrap();
+        assert_eq!(conflicts, vec!["hello.txt".to_string()]);
+        let keep_both = extract_archive(&zip_path, false, false).unwrap();
+        assert_eq!(keep_both.created_paths.len(), 1);
+        assert!(keep_both.created_paths[0].exists());
+        assert_ne!(keep_both.created_paths[0], f);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_version_comparison() {
+        assert_eq!(parse_semver("v0.2.0"), Some((0, 2, 0)));
+        assert_eq!(parse_semver("1.3.4-beta"), Some((1, 3, 4)));
+        assert!(is_newer_version("v0.3.0", "0.2.0"));
+        assert!(is_newer_version("v0.2.1", "0.2.0"));
+        assert!(!is_newer_version("v0.2.0", "0.2.0"));
+        assert!(!is_newer_version("v0.1.9", "0.2.0"));
     }
 }

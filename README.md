@@ -10,7 +10,7 @@ It opens folders faster than you can regret opening `node_modules`.
 - **Middle-click** a folder to open in a new tab; **middle-click** a tab to close it.
 - **Arrow keys**: `Left` = parent, `Right` = enter subfolder, `Up`/`Down` = move, `Enter` = open.
 - **Search**: Just type to filter current folder; `Ctrl+F` to fuzzy-search subfolders.
-- **Drives & Tabs**: Single-line drive usage, 1 locked pinned tab, tab fuzzy search, remembered layout & per-folder sort.
+- **Drives & Tabs**: Single-line drive usage, locked pinned tabs, tab fuzzy search, remembered layout & per-folder sort.
 - **Safe delete**: `Del` sends to Windows Recycle Bin.
 
 ## Install
