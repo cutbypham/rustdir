@@ -1322,7 +1322,7 @@ impl FileManagerApp {
                 _ => {}
             }
         }
-        let do_replace = replace.unwrap_or(false);
+        let do_replace = replace.unwrap_or(true);
         let (tx, rx) = mpsc::channel();
         let (ptx, prx) = mpsc::channel();
         self.archive_rx = Some(rx);
