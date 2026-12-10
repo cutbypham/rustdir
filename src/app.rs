@@ -1990,12 +1990,15 @@ impl FileManagerApp {
             }
 
             // Type-to-filter directly in the active panel (when no text box has focus).
+            // Don't activate when the first key is Space while the filter is empty.
             if !ctrl && !i.modifiers.alt {
+                let filter_empty = self.tabs[self.active_tab].filter.is_empty();
                 let mut typed = String::new();
                 for ev in &i.events {
                     if let egui::Event::Text(t) = ev {
                         for ch in t.chars() {
-                            if !ch.is_control() {
+                            if !ch.is_control() && !(filter_empty && typed.is_empty() && ch == ' ')
+                            {
                                 typed.push(ch);
                             }
                         }
