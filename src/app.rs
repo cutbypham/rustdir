@@ -1735,6 +1735,7 @@ impl FileManagerApp {
 
         let mut new_tab_dir = None;
         let mut reopen_closed = false;
+        let mut close_active = false;
         let mut cycle_tab = 0isize;
         let mut filter_modified = false;
         let mut thumb_zoom_delta = 0.0f32;
@@ -1752,11 +1753,14 @@ impl FileManagerApp {
                     new_tab_dir = Some(default_user_dir());
                 }
             }
-            if ctrl && i.key_pressed(egui::Key::S) {
-                cycle_tab = -1;
-            }
             if ctrl && i.key_pressed(egui::Key::W) {
+                close_active = true;
+            }
+            if !ctrl && i.modifiers.alt && i.key_pressed(egui::Key::S) {
                 cycle_tab = 1;
+            }
+            if !ctrl && i.modifiers.alt && i.key_pressed(egui::Key::W) {
+                cycle_tab = -1;
             }
             if ctrl && i.key_pressed(egui::Key::Tab) {
                 cycle_tab = if i.modifiers.shift { -1 } else { 1 };
@@ -1970,6 +1974,9 @@ impl FileManagerApp {
         }
         if reopen_closed {
             self.reopen_closed_tab();
+        }
+        if close_active {
+            self.close_tab(self.active_tab, false);
         }
         if cycle_tab != 0 && self.tabs.len() > 1 {
             let len = self.tabs.len() as isize;
@@ -2223,7 +2230,7 @@ impl FileManagerApp {
                                                 )
                                                 .frame(false),
                                             )
-                                            .on_hover_text("Close Tab")
+                                            .on_hover_text("Close Tab (Ctrl+W)")
                                             .clicked()
                                         {
                                             *close_idx = Some(idx);
