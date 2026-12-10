@@ -1326,18 +1326,30 @@ pub fn find_extract_conflicts(archive: &Path, into_subfolder: bool) -> Result<Ve
         .output()
         .map_err(|e| format!("Failed to inspect archive: {e}"))?;
     if !out.status.success() {
-        return Ok(Vec::new());
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            "Failed to inspect archive".to_string()
+        } else {
+            err
+        });
     }
     let mut seen = std::collections::HashSet::new();
     let mut conflicts = Vec::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let trimmed = line.trim().trim_start_matches("./").trim_start_matches(".\\");
-        let top = trimmed.split(['/', '\\']).next().unwrap_or("");
-        if top.is_empty() || !seen.insert(top.to_string()) {
+        let trimmed = line
+            .trim()
+            .trim_start_matches("./")
+            .trim_start_matches(".\\");
+        if trimmed.is_empty() || trimmed.ends_with('/') || trimmed.ends_with('\\') {
             continue;
         }
-        if parent.join(top).exists() {
-            conflicts.push(top.to_string());
+        let normalized = trimmed.replace('\\', "/");
+        if !seen.insert(normalized.clone()) {
+            continue;
+        }
+        let rel = normalized.split('/').collect::<PathBuf>();
+        if parent.join(&rel).exists() {
+            conflicts.push(normalized);
         }
     }
     Ok(conflicts)

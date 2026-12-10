@@ -654,6 +654,7 @@ pub struct FileManagerApp {
     last_dir_mtime: Option<std::time::SystemTime>,
     last_drives_mask: u32,
     archive_rx: Option<Receiver<Result<ArchiveJobResult, String>>>,
+    extract_queue: std::collections::VecDeque<(PathBuf, bool)>,
     transfer_rx: Option<Receiver<Result<TransferJobResult, String>>>,
     task_progress_rx: Option<Receiver<TaskProgress>>,
     task_progress: Option<TaskProgress>,
@@ -850,6 +851,7 @@ impl FileManagerApp {
             closed_tabs: Vec::new(),
             last_drives_mask: fs_ops::drives_bitmask(),
             archive_rx: None,
+            extract_queue: std::collections::VecDeque::new(),
             transfer_rx: None,
             task_progress_rx: None,
             task_progress: None,
@@ -1675,7 +1677,11 @@ impl FileManagerApp {
                 archive,
                 into_subfolder,
             } => {
-                self.start_extract(ctx, archive, into_subfolder, None);
+                if self.archive_rx.is_some() {
+                    self.extract_queue.push_back((archive, into_subfolder));
+                } else {
+                    self.start_extract(ctx, archive, into_subfolder, None);
+                }
             }
             PendingAction::CheckForUpdates => {
                 self.start_update_check(ctx.clone(), true);
@@ -3033,24 +3039,41 @@ impl FileManagerApp {
             ui.close();
         }
         if !entry.is_dir && fs_ops::is_archive_file(&entry.path) {
+            let mut archive_targets: Vec<PathBuf> = targets
+                .iter()
+                .filter(|p| !p.is_dir() && fs_ops::is_archive_file(p))
+                .cloned()
+                .collect();
+            if archive_targets.is_empty() {
+                archive_targets.push(entry.path.clone());
+            }
             if ui.button("Extract Here").clicked() {
-                actions.push(PendingAction::ExtractArchive {
-                    archive: entry.path.clone(),
-                    into_subfolder: false,
-                });
+                for arch in archive_targets.iter().cloned() {
+                    actions.push(PendingAction::ExtractArchive {
+                        archive: arch,
+                        into_subfolder: false,
+                    });
+                }
                 ui.close();
             }
-            let stem = entry
-                .path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("Extracted");
-            if ui.button(format!("Extract to {stem}\\")).clicked() {
-                actions.push(PendingAction::ExtractArchive {
-                    archive: entry.path.clone(),
-                    into_subfolder: true,
-                });
+            let sub_label = if archive_targets.len() > 1 {
+                format!("Extract {} archives to subfolders", archive_targets.len())
+            } else {
+                let stem = entry
+                    .path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Extracted");
+                format!("Extract to {stem}\\")
+            };
+            if ui.button(sub_label).clicked() {
+                for arch in archive_targets {
+                    actions.push(PendingAction::ExtractArchive {
+                        archive: arch,
+                        into_subfolder: true,
+                    });
+                }
                 ui.close();
             }
         }
@@ -4244,7 +4267,7 @@ impl FileManagerApp {
                                 choice = Some(true);
                                 keep_open = false;
                             }
-                            if ui.button("Keep Both").clicked() {
+                            if ui.button("Keep Both (Make a Copy)").clicked() {
                                 choice = Some(false);
                                 keep_open = false;
                             }
@@ -4407,6 +4430,11 @@ impl eframe::App for FileManagerApp {
                 Err(mpsc::TryRecvError::Empty) => {
                     ctx.request_repaint();
                 }
+            }
+        }
+        if self.archive_rx.is_none() && self.modal.is_none() {
+            if let Some((next_archive, into_sub)) = self.extract_queue.pop_front() {
+                self.start_extract(&ctx, next_archive, into_sub, None);
             }
         }
         if let Some(rx) = &self.update_check_rx {
