@@ -596,30 +596,81 @@ pub fn read_dir_entries(
     }
 
     scored_entries.sort_by(|(sa, a), (sb, b)| {
-        // Folders always come first
-        match b.is_dir.cmp(&a.is_dir) {
-            std::cmp::Ordering::Equal => {}
-            other => return other,
-        }
-        if has_filter {
-            match sb.cmp(sa) {
-                std::cmp::Ordering::Equal => {}
-                other => return other,
-            }
-        }
-        let ord = match sort_by {
-            SortBy::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-            SortBy::Size => a.size.cmp(&b.size),
-            SortBy::Modified => a.modified.cmp(&b.modified),
-        };
-        let ord = match sort_order {
-            SortOrder::Asc => ord,
-            SortOrder::Desc => ord.reverse(),
-        };
-        ord.then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        compare_entries(a, b, *sa, *sb, has_filter, sort_by, sort_order, None)
     });
 
     Ok(scored_entries.into_iter().map(|(_, e)| e).collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compare_entries(
+    a: &FileEntry,
+    b: &FileEntry,
+    score_a: i32,
+    score_b: i32,
+    has_filter: bool,
+    sort_by: SortBy,
+    sort_order: SortOrder,
+    folder_sizes: Option<&std::collections::HashMap<PathBuf, u64>>,
+) -> std::cmp::Ordering {
+    // Folders always come first
+    match b.is_dir.cmp(&a.is_dir) {
+        std::cmp::Ordering::Equal => {}
+        other => return other,
+    }
+    if has_filter {
+        match score_b.cmp(&score_a) {
+            std::cmp::Ordering::Equal => {}
+            other => return other,
+        }
+    }
+    let entry_size = |e: &FileEntry| -> u64 {
+        if e.is_dir {
+            folder_sizes
+                .and_then(|m| m.get(&e.path).copied())
+                .unwrap_or(e.size)
+        } else {
+            e.size
+        }
+    };
+    let ord = match sort_by {
+        SortBy::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+        SortBy::Size => entry_size(a).cmp(&entry_size(b)),
+        SortBy::Modified => a.modified.cmp(&b.modified),
+    };
+    let ord = match sort_order {
+        SortOrder::Asc => ord,
+        SortOrder::Desc => ord.reverse(),
+    };
+    ord.then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+}
+
+/// Sorts `entries` in-place using the active filter, sort column/order,
+/// optional cached `folder_sizes`, and `favorites` (favorited items first).
+pub fn sort_entries(
+    entries: &mut Vec<FileEntry>,
+    filter: &str,
+    sort_by: SortBy,
+    sort_order: SortOrder,
+    folder_sizes: Option<&std::collections::HashMap<PathBuf, u64>>,
+    favorites: &std::collections::HashSet<PathBuf>,
+) {
+    let has_filter = !filter.trim().is_empty();
+    if has_filter {
+        let mut scored: Vec<(i32, FileEntry)> = entries
+            .drain(..)
+            .map(|e| (fuzzy_match(filter, &e.name).unwrap_or(0), e))
+            .collect();
+        scored.sort_by(|(sa, a), (sb, b)| {
+            compare_entries(a, b, *sa, *sb, true, sort_by, sort_order, folder_sizes)
+        });
+        entries.extend(scored.into_iter().map(|(_, e)| e));
+    } else {
+        entries.sort_by(|a, b| {
+            compare_entries(a, b, 0, 0, false, sort_by, sort_order, folder_sizes)
+        });
+    }
+    sort_entries_by_favorites(entries, favorites);
 }
 
 /// Stable-sorts `entries` so that favorited items always appear at the very top
@@ -2219,6 +2270,51 @@ mod tests {
             assert_eq!(names[2], "alpha_dir", "failed for {sort_by:?} {sort_order:?}");
             assert_eq!(names[3], "beta.txt", "failed for {sort_by:?} {sort_order:?}");
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_sort_entries_folder_sizes() {
+        let root = temp_test_dir("folder_sizes_sort");
+        let dir_small = root.join("z_small");
+        let dir_large = root.join("a_large");
+        let dir_med = root.join("m_med");
+        fs::create_dir_all(&dir_small).unwrap();
+        fs::create_dir_all(&dir_large).unwrap();
+        fs::create_dir_all(&dir_med).unwrap();
+        let file_tiny = create_file(&root, "tiny.txt").unwrap();
+        fs::write(&file_tiny, b"1").unwrap();
+
+        let mut folder_sizes = std::collections::HashMap::new();
+        folder_sizes.insert(dir_small.clone(), 100);
+        folder_sizes.insert(dir_med.clone(), 500);
+        folder_sizes.insert(dir_large.clone(), 1000);
+
+        let favs = std::collections::HashSet::new();
+
+        let mut entries = read_dir_entries(&root, true, "", SortBy::Name, SortOrder::Asc).unwrap();
+        sort_entries(
+            &mut entries,
+            "",
+            SortBy::Size,
+            SortOrder::Asc,
+            Some(&folder_sizes),
+            &favs,
+        );
+        let names_asc: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names_asc, vec!["z_small", "m_med", "a_large", "tiny.txt"]);
+
+        sort_entries(
+            &mut entries,
+            "",
+            SortBy::Size,
+            SortOrder::Desc,
+            Some(&folder_sizes),
+            &favs,
+        );
+        let names_desc: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names_desc, vec!["a_large", "m_med", "z_small", "tiny.txt"]);
 
         let _ = fs::remove_dir_all(&root);
     }

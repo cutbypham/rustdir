@@ -1212,7 +1212,18 @@ impl FileManagerApp {
             let res = read_dir_entries(&cur_path, show_hidden, &filter_str, sort_by, sort_order);
             match res {
                 Ok(mut entries) => {
-                    fs_ops::sort_entries_by_favorites(&mut entries, &self.favorites);
+                    if sort_by == SortBy::Size {
+                        fs_ops::sort_entries(
+                            &mut entries,
+                            &filter_str,
+                            sort_by,
+                            sort_order,
+                            Some(&self.folder_sizes),
+                            &self.favorites,
+                        );
+                    } else {
+                        fs_ops::sort_entries_by_favorites(&mut entries, &self.favorites);
+                    }
                     let count = entries.len();
                     for e in &entries {
                         if e.is_dir
@@ -1251,7 +1262,18 @@ impl FileManagerApp {
                 .unwrap_or((SortBy::Name, SortOrder::Asc));
             let mut entries = read_dir_entries(&dir_path, show_hidden, "", s_by, s_ord)
                 .unwrap_or_default();
-            fs_ops::sort_entries_by_favorites(&mut entries, &self.favorites);
+            if s_by == SortBy::Size {
+                fs_ops::sort_entries(
+                    &mut entries,
+                    "",
+                    s_by,
+                    s_ord,
+                    Some(&self.folder_sizes),
+                    &self.favorites,
+                );
+            } else {
+                fs_ops::sort_entries_by_favorites(&mut entries, &self.favorites);
+            }
             cols.push((dir_path, entries));
         }
         self.tabs[self.active_tab].ancestor_columns = std::sync::Arc::new(cols);
@@ -4688,8 +4710,25 @@ impl eframe::App for FileManagerApp {
             }
         });
 
+        let mut updated_active_dir_size = false;
         while let Ok((dir, sz)) = self.dir_size_rx.try_recv() {
+            let tab = &self.tabs[self.active_tab];
+            if dir.parent() == Some(tab.current_path.as_path()) || tab.recursive_search {
+                updated_active_dir_size = true;
+            }
             self.folder_sizes.insert(dir, sz);
+        }
+        if updated_active_dir_size && self.sort_by == SortBy::Size {
+            let tab = &mut self.tabs[self.active_tab];
+            let entries = std::sync::Arc::make_mut(&mut tab.entries);
+            fs_ops::sort_entries(
+                entries,
+                &tab.filter,
+                self.sort_by,
+                self.sort_order,
+                Some(&self.folder_sizes),
+                &self.favorites,
+            );
         }
         if let Some(prx) = &self.task_progress_rx {
             while let Ok(prog) = prx.try_recv() {
