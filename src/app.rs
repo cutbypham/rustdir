@@ -3224,6 +3224,14 @@ impl FileManagerApp {
                         );
                         if self.focus_filter {
                             filter_resp.request_focus();
+                            let char_len = self.tabs[self.active_tab].filter.chars().count();
+                            let mut state = egui::TextEdit::load_state(ui.ctx(), filter_resp.id)
+                                .unwrap_or_default();
+                            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                                egui::text::CCursor::new(0),
+                                egui::text::CCursor::new(char_len),
+                            )));
+                            egui::TextEdit::store_state(ui.ctx(), filter_resp.id, state);
                             self.focus_filter = false;
                         }
                         if filter_resp.changed() {
