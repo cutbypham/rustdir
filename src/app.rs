@@ -1274,7 +1274,20 @@ impl FileManagerApp {
     fn current_selection_or(&self, fallback: &Path) -> Vec<PathBuf> {
         let tab = self.tab();
         if tab.selected.contains(fallback) && !tab.selected.is_empty() {
-            tab.selected.iter().cloned().collect()
+            let mut ordered: Vec<PathBuf> = tab
+                .entries
+                .iter()
+                .filter(|e| tab.selected.contains(&e.path))
+                .map(|e| e.path.clone())
+                .collect();
+            if ordered.len() < tab.selected.len() {
+                for p in &tab.selected {
+                    if !ordered.contains(p) {
+                        ordered.push(p.clone());
+                    }
+                }
+            }
+            ordered
         } else {
             vec![fallback.to_path_buf()]
         }
@@ -1677,7 +1690,7 @@ impl FileManagerApp {
                 archive,
                 into_subfolder,
             } => {
-                if self.archive_rx.is_some() {
+                if self.archive_rx.is_some() || self.modal.is_some() {
                     self.extract_queue.push_back((archive, into_subfolder));
                 } else {
                     self.start_extract(ctx, archive, into_subfolder, None);
@@ -3047,7 +3060,12 @@ impl FileManagerApp {
             if archive_targets.is_empty() {
                 archive_targets.push(entry.path.clone());
             }
-            if ui.button("Extract Here").clicked() {
+            let here_label = if archive_targets.len() > 1 {
+                format!("Extract {} archives Here", archive_targets.len())
+            } else {
+                "Extract Here".to_string()
+            };
+            if ui.button(here_label).clicked() {
                 for arch in archive_targets.iter().cloned() {
                     actions.push(PendingAction::ExtractArchive {
                         archive: arch,
@@ -4045,7 +4063,12 @@ impl FileManagerApp {
                     )
                 });
 
-                if self.drag_payload.is_none() && pointer_pos.is_some_and(|p| list_rect.contains(p))
+                let overlay_open = egui::Popup::is_any_open(ui.ctx())
+                    || self.drop_menu.is_some()
+                    || self.modal.is_some();
+                if self.drag_payload.is_none()
+                    && !overlay_open
+                    && ui.rect_contains_pointer(list_rect)
                 {
                     if middle_pressed {
                         self.marquee_start = pointer_pos;
@@ -4934,18 +4957,29 @@ impl eframe::App for FileManagerApp {
             });
 
         // External files dropped from Windows Explorer
+        let cur_tab_dir = self.tab().current_path.clone();
         let external_dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
                 .iter()
                 .map(|f| f.path().to_path_buf())
+                .filter(|p| p != &cur_tab_dir && p.parent() != Some(cur_tab_dir.as_path()))
                 .collect()
         });
         if !external_dropped.is_empty() {
-            actions.push(PendingAction::CopyTo(
-                external_dropped,
-                self.tab().current_path.clone(),
-            ));
+            actions.push(PendingAction::CopyTo(external_dropped, cur_tab_dir));
+        }
+
+        // Handoff to native Windows OLE drag-and-drop when cursor leaves window
+        if self.drag_payload.is_some() {
+            ctx.request_repaint();
+            if let Some((hwnd_raw, ui_tid)) = fs_ops::external_drag_handoff_target() {
+                let paths = self.drag_payload.take().unwrap_or_default();
+                let ctx_rep = ctx.clone();
+                fs_ops::start_external_file_drag(paths, hwnd_raw, ui_tid, move || {
+                    ctx_rep.request_repaint();
+                });
+            }
         }
 
         // Internal drag-and-drop badge and drop completion

@@ -1817,6 +1817,191 @@ pub fn launch_downloaded_update(downloaded: &Path) -> Result<(), String> {
     opener::open(downloaded).map_err(|e| format!("Failed to open update: {e}"))
 }
 
+static EXTERNAL_DRAG_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn external_drag_handoff_target() -> Option<(isize, u32)> {
+    #[cfg(windows)]
+    {
+        use std::sync::atomic::Ordering;
+        use windows::Win32::Foundation::{POINT, RECT};
+        use windows::Win32::Graphics::Gdi::ClientToScreen;
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            GetAsyncKeyState, GetCapture, VK_LBUTTON,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetClientRect, GetCursorPos, GetWindowThreadProcessId,
+        };
+
+        if EXTERNAL_DRAG_ACTIVE.load(Ordering::SeqCst) {
+            return None;
+        }
+        let lbutton_down =
+            unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 };
+        if !lbutton_down {
+            return None;
+        }
+        let hwnd = unsafe { GetCapture() };
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let ui_tid = unsafe { GetCurrentThreadId() };
+        let hwnd_tid = unsafe { GetWindowThreadProcessId(hwnd, None) };
+        if hwnd_tid != ui_tid {
+            return None;
+        }
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_err() {
+            return None;
+        }
+        let mut rc = RECT::default();
+        if unsafe { GetClientRect(hwnd, &mut rc) }.is_err() {
+            return None;
+        }
+        let mut tl = POINT { x: rc.left, y: rc.top };
+        let mut br = POINT {
+            x: rc.right,
+            y: rc.bottom,
+        };
+        if !unsafe { ClientToScreen(hwnd, &mut tl) }.as_bool()
+            || !unsafe { ClientToScreen(hwnd, &mut br) }.as_bool()
+        {
+            return None;
+        }
+        if pt.x < tl.x || pt.y < tl.y || pt.x >= br.x || pt.y >= br.y {
+            Some((hwnd.0 as isize, ui_tid))
+        } else {
+            None
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+pub fn start_external_file_drag(
+    paths: Vec<PathBuf>,
+    hwnd_raw: isize,
+    ui_tid: u32,
+    on_done: impl FnOnce() + Send + 'static,
+) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use std::sync::atomic::Ordering;
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::System::Com::{IBindCtx, IDataObject};
+        use windows::Win32::System::Ole::{
+            DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, IDropSource, OleInitialize,
+            OleUninitialize,
+        };
+        use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+        use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+        use windows::Win32::UI::Shell::{
+            BHID_DataObject, ILFree, SHCreateShellItemArrayFromIDLists, SHDoDragDrop,
+            SHParseDisplayName,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_LBUTTONUP};
+
+        if paths.is_empty() {
+            return;
+        }
+        if EXTERNAL_DRAG_ACTIVE
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+
+            let still_down =
+                unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 };
+            if still_down && unsafe { OleInitialize(None) }.is_ok() {
+                let mut pidls: Vec<*const ITEMIDLIST> = Vec::with_capacity(paths.len());
+                for p in &paths {
+                    let raw = p.as_os_str().to_string_lossy();
+                    let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+                    let wide: Vec<u16> = std::ffi::OsStr::new(clean)
+                        .encode_wide()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+                    if unsafe {
+                        SHParseDisplayName(
+                            PCWSTR(wide.as_ptr()),
+                            None::<&IBindCtx>,
+                            &mut pidl,
+                            0,
+                            None,
+                        )
+                    }
+                    .is_ok()
+                        && !pidl.is_null()
+                    {
+                        pidls.push(pidl as *const ITEMIDLIST);
+                    }
+                }
+
+                if !pidls.is_empty() {
+                    let array_res = unsafe { SHCreateShellItemArrayFromIDLists(&pidls) };
+                    for &pidl in &pidls {
+                        unsafe { ILFree(Some(pidl)) };
+                    }
+                    if let Ok(item_array) = array_res {
+                        if let Ok(data_obj) = unsafe {
+                            item_array.BindToHandler::<_, IDataObject>(
+                                None::<&IBindCtx>,
+                                &BHID_DataObject,
+                            )
+                        } {
+                            let drag_tid = unsafe { GetCurrentThreadId() };
+                            let attached = if drag_tid != ui_tid {
+                                unsafe { AttachThreadInput(drag_tid, ui_tid, true) }.as_bool()
+                            } else {
+                                false
+                            };
+
+                            let _ = unsafe {
+                                SHDoDragDrop(
+                                    None,
+                                    &data_obj,
+                                    None::<&IDropSource>,
+                                    DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
+                                )
+                            };
+
+                            if attached {
+                                let _ = unsafe { AttachThreadInput(drag_tid, ui_tid, false) };
+                            }
+
+                            let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+                            let _ = unsafe {
+                                PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), LPARAM(0))
+                            };
+                        }
+                    }
+                }
+
+                unsafe { OleUninitialize() };
+            }
+
+            EXTERNAL_DRAG_ACTIVE.store(false, Ordering::SeqCst);
+            on_done();
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (paths, hwnd_raw, ui_tid);
+        on_done();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

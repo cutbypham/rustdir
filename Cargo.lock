@@ -2846,7 +2846,7 @@ dependencies = [
 
 [[package]]
 name = "rustdir"
-version = "0.3.13"
+version = "0.3.14"
 dependencies = [
  "chrono",
  "dirs",
@@ -2854,6 +2854,7 @@ dependencies = [
  "image",
  "opener",
  "trash",
+ "windows",
  "windows-sys 0.101.0",
 ]
 
