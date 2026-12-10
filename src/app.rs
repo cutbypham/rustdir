@@ -2036,7 +2036,7 @@ impl FileManagerApp {
             }
             if let Some(start) = self.ctrl_w_hold_start {
                 let elapsed = start.elapsed().as_secs_f32();
-                if elapsed >= 2.0 {
+                if elapsed >= 1.0 {
                     let unpinned_count = self.tabs.iter().filter(|t| !t.pinned).count();
                     self.close_other_tabs(self.active_tab);
                     self.ctrl_w_hold_start = None;
@@ -2048,7 +2048,7 @@ impl FileManagerApp {
                     };
                     self.set_status(msg, false);
                 } else {
-                    let remaining = (2.0 - elapsed).max(0.0);
+                    let remaining = (1.0 - elapsed).max(0.0);
                     ctx.request_repaint_after(std::time::Duration::from_millis(50));
                     self.set_status(
                         format!("Hold Ctrl+W ({remaining:.1}s) to close all unpinned tabs..."),
@@ -4538,7 +4538,7 @@ impl FileManagerApp {
                                 &[
                                     ("Ctrl+T", "New tab"),
                                     ("Ctrl+W", "Close active tab (unpinned)"),
-                                    ("Hold Ctrl+W (2s, pinned tab)", "Close all unpinned tabs"),
+                                    ("Hold Ctrl+W (1s, pinned tab)", "Close all unpinned tabs"),
                                     ("Ctrl+Shift+T", "Reopen closed tab"),
                                     ("Alt+S / Ctrl+Tab", "Next tab"),
                                     ("Alt+W / Ctrl+Shift+Tab", "Previous tab"),
