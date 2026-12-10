@@ -4471,21 +4471,24 @@ impl FileManagerApp {
                                         ..Default::default()
                                     })
                                     .show(ui, |ui| {
-                                        for (idx, (title, items)) in sections.iter().enumerate() {
-                                            if idx > 0 {
-                                                ui.add_space(6.0);
-                                            }
-                                            ui.label(
-                                                egui::RichText::new(*title)
-                                                    .size(12.5)
-                                                    .strong()
-                                                    .color(ACCENT_BLUE),
-                                            );
-                                            ui.add_space(2.0);
-                                            egui::Grid::new(("shortcuts_grid", *title))
-                                                .num_columns(2)
-                                                .spacing([18.0, 3.0])
-                                                .show(ui, |ui| {
+                                        egui::Grid::new("shortcuts_grid")
+                                            .num_columns(2)
+                                            .spacing([18.0, 4.0])
+                                            .show(ui, |ui| {
+                                                for (idx, (title, items)) in
+                                                    sections.iter().enumerate()
+                                                {
+                                                    if idx > 0 {
+                                                        ui.add_space(6.0);
+                                                        ui.end_row();
+                                                    }
+                                                    ui.label(
+                                                        egui::RichText::new(*title)
+                                                            .size(12.5)
+                                                            .strong()
+                                                            .color(ACCENT_BLUE),
+                                                    );
+                                                    ui.end_row();
                                                     for (keys, desc) in *items {
                                                         ui.label(
                                                             egui::RichText::new(*keys)
@@ -4500,8 +4503,8 @@ impl FileManagerApp {
                                                         );
                                                         ui.end_row();
                                                     }
-                                                });
-                                        }
+                                                }
+                                            });
                                     });
                             });
                         ui.add_space(8.0);

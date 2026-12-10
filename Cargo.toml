@@ -1,6 +1,6 @@
 [package]
 name = "rustdir"
-version = "0.3.20"
+version = "0.3.21"
 edition = "2024"
 description = "A fast Windows file manager in Rust with Miller columns and Chrome-style vertical tabs."
 license = "MIT"
