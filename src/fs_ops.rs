@@ -48,13 +48,34 @@ pub enum CloudSyncStatus {
 #[derive(Debug, Clone)]
 pub struct FileEntry {
     pub name: String,
+    pub name_lower: String,
     pub path: PathBuf,
     pub is_dir: bool,
     pub is_hidden: bool,
     pub size: u64,
+    pub size_str: String,
     pub modified: Option<DateTime<Local>>,
+    pub modified_str: String,
     pub extension: String,
     pub sync_status: CloudSyncStatus,
+}
+
+fn format_modified(modified: Option<DateTime<Local>>) -> String {
+    let Some(m) = modified else {
+        return "—".to_string();
+    };
+    use chrono::{Datelike, Timelike};
+    let (is_pm, hour12) = m.hour12();
+    let ampm = if is_pm { "PM" } else { "AM" };
+    format!(
+        "{:04}-{:02}-{:02}  {:02}:{:02} {}",
+        m.year(),
+        m.month(),
+        m.day(),
+        hour12,
+        m.minute(),
+        ampm
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -271,13 +292,25 @@ pub fn compute_dir_size(root: &Path) -> u64 {
     total
 }
 
+#[cfg(test)]
 pub fn search_dir_recursive(
     root: &Path,
     show_hidden: bool,
     query: &str,
     max_results: usize,
 ) -> Vec<FileEntry> {
-    if query.trim().is_empty() {
+    search_dir_recursive_cancel(root, show_hidden, query, max_results, || false)
+}
+
+pub fn search_dir_recursive_cancel<F: Fn() -> bool>(
+    root: &Path,
+    show_hidden: bool,
+    query: &str,
+    max_results: usize,
+    is_cancelled: F,
+) -> Vec<FileEntry> {
+    let pq = PreparedQuery::new(query);
+    if pq.is_empty() {
         return Vec::new();
     }
 
@@ -290,19 +323,25 @@ pub fn search_dir_recursive(
         score: i32,
         is_dir: bool,
         display_name: String,
+        display_name_lower: String,
         path: PathBuf,
+        metadata: Option<fs::Metadata>,
     }
     let mut matched: Vec<Candidate> = Vec::new();
 
     while let Some(dir) = queue.pop_front() {
-        if visited >= MAX_VISITED {
+        if visited >= MAX_VISITED || is_cancelled() {
             break;
         }
         let Ok(read_dir) = fs::read_dir(&dir) else {
             continue;
         };
+        let is_root = dir == root;
         for item in read_dir.flatten() {
             visited += 1;
+            if (visited & 63) == 0 && is_cancelled() {
+                return Vec::new();
+            }
             if visited >= MAX_VISITED {
                 break;
             }
@@ -320,45 +359,78 @@ pub fn search_dir_recursive(
                 queue.push_back(entry_path.clone());
             }
 
-            let display_name = entry_path
-                .strip_prefix(root)
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_else(|_| file_name.clone());
-
-            let score = fuzzy_match(query, &file_name)
-                .map(|s| s + 40)
-                .or_else(|| fuzzy_match(query, &display_name));
+            let fn_score = pq.score_str(&file_name).map(|s| s + 40);
+            let (score, display_name) = if let Some(s) = fn_score {
+                let dn = if is_root {
+                    file_name
+                } else {
+                    entry_path
+                        .strip_prefix(root)
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or(file_name)
+                };
+                (Some(s), dn)
+            } else if is_root {
+                (None, String::new())
+            } else {
+                let dn = entry_path
+                    .strip_prefix(root)
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or(file_name);
+                let s = pq.score_str(&dn);
+                (s, dn)
+            };
 
             if let Some(s) = score {
+                let display_name_lower = display_name.to_lowercase();
+                let metadata = item.metadata().ok();
                 matched.push(Candidate {
                     score: s,
                     is_dir,
                     display_name,
+                    display_name_lower,
                     path: entry_path,
+                    metadata,
                 });
             }
         }
+    }
+
+    if is_cancelled() {
+        return Vec::new();
     }
 
     matched.sort_by(|a, b| {
         b.score
             .cmp(&a.score)
             .then_with(|| b.is_dir.cmp(&a.is_dir))
-            .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
+            .then_with(|| a.display_name_lower.cmp(&b.display_name_lower))
     });
     matched.truncate(max_results);
 
+    let root_is_gdrive = is_google_drive_path(root);
     let mut results = Vec::with_capacity(matched.len());
     for c in matched {
-        let Ok(metadata) = fs::metadata(&c.path) else {
+        let Some(metadata) = c.metadata.or_else(|| fs::metadata(&c.path).ok()) else {
             continue;
         };
-        let is_hidden = is_hidden_entry(&c.path, &metadata);
+        let file_name_str = c
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        let is_hidden = is_hidden_entry(file_name_str, &metadata);
         if !show_hidden && is_hidden {
             continue;
         }
         let size = if c.is_dir { 0 } else { metadata.len() };
+        let size_str = if c.is_dir {
+            String::new()
+        } else {
+            format_size(size)
+        };
         let modified = metadata.modified().ok().map(DateTime::<Local>::from);
+        let modified_str = format_modified(modified);
         let extension = if c.is_dir {
             String::new()
         } else {
@@ -368,16 +440,21 @@ pub fn search_dir_recursive(
                 .unwrap_or("")
                 .to_lowercase()
         };
-                results.push(FileEntry {
-                    name: c.display_name,
-                    path: c.path.clone(),
-                    is_dir: c.is_dir,
-                    is_hidden,
-                    size,
-                    modified,
-                    extension,
-                    sync_status: detect_cloud_sync(&c.path, &metadata),
-                });
+        let is_gdrive = root_is_gdrive || is_google_drive_path(&c.path);
+        let sync_status = detect_cloud_sync_fast(is_gdrive, &extension, &metadata);
+        results.push(FileEntry {
+            name: c.display_name,
+            name_lower: c.display_name_lower,
+            path: c.path,
+            is_dir: c.is_dir,
+            is_hidden,
+            size,
+            size_str,
+            modified,
+            modified_str,
+            extension,
+            sync_status,
+        });
     }
     results
 }
@@ -394,8 +471,21 @@ pub fn is_google_drive_path(path: &Path) -> bool {
         || path_str.contains("\\shared drives")
 }
 
+fn is_gdrive_entry_name(name_lower: &str) -> bool {
+    name_lower.contains("google drive")
+        || name_lower.contains("goog_drive")
+        || name_lower.contains("google_drive")
+        || name_lower.contains("gdrive")
+        || name_lower.starts_with("my drive")
+        || name_lower.starts_with("shared drives")
+}
+
 #[cfg(windows)]
-fn detect_cloud_sync(path: &Path, metadata: &fs::Metadata) -> CloudSyncStatus {
+fn detect_cloud_sync_fast(
+    is_gdrive: bool,
+    ext_lower: &str,
+    metadata: &fs::Metadata,
+) -> CloudSyncStatus {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
     const FILE_ATTRIBUTE_PINNED: u32 = 0x0008_0000;
@@ -403,18 +493,14 @@ fn detect_cloud_sync(path: &Path, metadata: &fs::Metadata) -> CloudSyncStatus {
     const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
     const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 
-    if !is_google_drive_path(path) {
+    if !is_gdrive {
         return CloudSyncStatus::None;
     }
 
-    let path_str = path.to_string_lossy().to_lowercase();
-
-    if path_str.ends_with(".gdoc")
-        || path_str.ends_with(".gsheet")
-        || path_str.ends_with(".gslides")
-        || path_str.ends_with(".gdraw")
-        || path_str.ends_with(".gmap")
-    {
+    if matches!(
+        ext_lower,
+        "gdoc" | "gsheet" | "gslides" | "gdraw" | "gmap"
+    ) {
         return CloudSyncStatus::CloudOnly;
     }
 
@@ -446,28 +532,145 @@ fn detect_cloud_sync(path: &Path, metadata: &fs::Metadata) -> CloudSyncStatus {
 }
 
 #[cfg(not(windows))]
-fn detect_cloud_sync(_path: &Path, _metadata: &fs::Metadata) -> CloudSyncStatus {
+fn detect_cloud_sync_fast(
+    _is_gdrive: bool,
+    _ext_lower: &str,
+    _metadata: &fs::Metadata,
+) -> CloudSyncStatus {
     CloudSyncStatus::None
 }
 
 #[cfg(windows)]
-fn is_hidden_entry(path: &Path, metadata: &fs::Metadata) -> bool {
+fn is_hidden_entry(file_name: &str, metadata: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
     const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
     let attrs = metadata.file_attributes();
-    let dot_hidden = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.starts_with('.'));
-    (attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0 || dot_hidden
+    (attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0 || file_name.starts_with('.')
 }
 
 #[cfg(not(windows))]
-fn is_hidden_entry(path: &Path, _metadata: &fs::Metadata) -> bool {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.starts_with('.'))
+fn is_hidden_entry(file_name: &str, _metadata: &fs::Metadata) -> bool {
+    file_name.starts_with('.')
+}
+
+pub struct PreparedQuery {
+    trimmed_lower: String,
+    trimmed_char_len: usize,
+    chars: Vec<char>,
+    ascii_bytes: Vec<u8>,
+    is_ascii: bool,
+}
+
+impl PreparedQuery {
+    pub fn new(query: &str) -> Self {
+        let trimmed_lower = query.trim().to_lowercase();
+        let trimmed_char_len = trimmed_lower.chars().count();
+        let chars: Vec<char> = trimmed_lower.chars().filter(|c| !c.is_whitespace()).collect();
+        let is_ascii = trimmed_lower.is_ascii() && chars.iter().all(|c| c.is_ascii());
+        let ascii_bytes = if is_ascii {
+            chars.iter().map(|&c| c as u8).collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            trimmed_lower,
+            trimmed_char_len,
+            chars,
+            ascii_bytes,
+            is_ascii,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.chars.is_empty()
+    }
+
+    pub fn score_lower(&self, c_lower: &str) -> Option<i32> {
+        if self.chars.is_empty() {
+            return Some(0);
+        }
+
+        if let Some(byte_idx) = c_lower.find(&self.trimmed_lower) {
+            let mut score = 60 + (self.trimmed_char_len as i32 * 25);
+            if byte_idx == 0 {
+                score += 20;
+            } else if let Some(prev) = c_lower[..byte_idx].chars().next_back() {
+                if matches!(prev, ' ' | '_' | '-' | '.' | '\\' | '/') {
+                    score += 15;
+                }
+            }
+            return Some(score);
+        }
+
+        if self.is_ascii && c_lower.is_ascii() {
+            let bytes = c_lower.as_bytes();
+            let qb = &self.ascii_bytes;
+            let mut qi = 0usize;
+            let mut score: i32 = 0;
+            let mut prev_match_idx: Option<usize> = None;
+            for (ci, &b) in bytes.iter().enumerate() {
+                if b == qb[qi] {
+                    score += 10;
+                    if prev_match_idx == Some(ci.wrapping_sub(1)) && ci > 0 {
+                        score += 15;
+                    }
+                    if ci == 0 || matches!(bytes[ci - 1], b' ' | b'_' | b'-' | b'.' | b'\\' | b'/') {
+                        score += 12;
+                    }
+                    prev_match_idx = Some(ci);
+                    qi += 1;
+                    if qi == qb.len() {
+                        return Some(score);
+                    }
+                }
+            }
+            return None;
+        }
+
+        let mut qi = 0usize;
+        let mut score: i32 = 0;
+        let mut prev_match_idx: Option<usize> = None;
+        let mut prev_ch = '\0';
+        for (ci, ch) in c_lower.chars().enumerate() {
+            if ch == self.chars[qi] {
+                score += 10;
+                if let Some(prev) = prev_match_idx {
+                    if ci == prev + 1 {
+                        score += 15;
+                    }
+                }
+                if ci == 0 || matches!(prev_ch, ' ' | '_' | '-' | '.' | '\\' | '/') {
+                    score += 12;
+                }
+                prev_match_idx = Some(ci);
+                qi += 1;
+                if qi == self.chars.len() {
+                    return Some(score);
+                }
+            }
+            prev_ch = ch;
+        }
+        None
+    }
+
+    pub fn score_str(&self, candidate: &str) -> Option<i32> {
+        if self.chars.is_empty() {
+            return Some(0);
+        }
+        if candidate.len() <= 128 && candidate.is_ascii() {
+            let mut buf = [0u8; 128];
+            let src = candidate.as_bytes();
+            for (dst, &b) in buf[..src.len()].iter_mut().zip(src.iter()) {
+                *dst = b.to_ascii_lowercase();
+            }
+            let lower = std::str::from_utf8(&buf[..src.len()]).unwrap_or("");
+            self.score_lower(lower)
+        } else {
+            let lower = candidate.to_lowercase();
+            self.score_lower(&lower)
+        }
+    }
 }
 
 pub fn fuzzy_match_indices(query: &str, candidate: &str) -> Option<(i32, Vec<usize>)> {
@@ -487,7 +690,7 @@ pub fn fuzzy_match_indices(query: &str, candidate: &str) -> Option<(i32, Vec<usi
         let mut score = 60 + (len as i32 * 25);
         if char_start == 0 {
             score += 20;
-        } else if let Some(prev) = c_lower[..byte_idx].chars().last() {
+        } else if let Some(prev) = c_lower[..byte_idx].chars().next_back() {
             if matches!(prev, ' ' | '_' | '-' | '.' | '\\' | '/') {
                 score += 15;
             }
@@ -495,43 +698,39 @@ pub fn fuzzy_match_indices(query: &str, candidate: &str) -> Option<(i32, Vec<usi
         return Some((score, indices));
     }
 
-    let c_chars: Vec<char> = c_lower.chars().collect();
     let mut qi = 0;
     let mut score: i32 = 0;
     let mut prev_match_idx: Option<usize> = None;
     let mut indices = Vec::with_capacity(q_chars.len());
+    let mut prev_ch = '\0';
 
-    for (ci, &ch) in c_chars.iter().enumerate() {
-        if qi < q_chars.len() && ch == q_chars[qi] {
+    for (ci, ch) in c_lower.chars().enumerate() {
+        if ch == q_chars[qi] {
             score += 10;
             if let Some(prev) = prev_match_idx {
                 if ci == prev + 1 {
                     score += 15;
                 }
             }
-            if ci == 0
-                || matches!(
-                    c_chars[ci - 1],
-                    ' ' | '_' | '-' | '.' | '\\' | '/'
-                )
-            {
+            if ci == 0 || matches!(prev_ch, ' ' | '_' | '-' | '.' | '\\' | '/') {
                 score += 12;
             }
             prev_match_idx = Some(ci);
             indices.push(ci);
             qi += 1;
+            if qi == q_chars.len() {
+                return Some((score, indices));
+            }
         }
+        prev_ch = ch;
     }
 
-    if qi == q_chars.len() {
-        Some((score, indices))
-    } else {
-        None
-    }
+    None
 }
 
+#[cfg(test)]
 pub fn fuzzy_match(query: &str, candidate: &str) -> Option<i32> {
-    fuzzy_match_indices(query, candidate).map(|(score, _)| score)
+    PreparedQuery::new(query).score_str(candidate)
 }
 
 pub fn read_dir_entries(
@@ -542,14 +741,16 @@ pub fn read_dir_entries(
     sort_order: SortOrder,
 ) -> Result<Vec<FileEntry>, String> {
     let read_dir = fs::read_dir(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
-    let has_filter = !filter.trim().is_empty();
+    let pq = PreparedQuery::new(filter);
+    let has_filter = !pq.is_empty();
+    let parent_is_gdrive = is_google_drive_path(path);
     let mut scored_entries: Vec<(i32, FileEntry)> = Vec::new();
 
     for item in read_dir.flatten() {
-        let entry_path = item.path();
         let name = item.file_name().to_string_lossy().to_string();
+        let name_lower = name.to_lowercase();
         let score = if has_filter {
-            match fuzzy_match(filter, &name) {
+            match pq.score_lower(&name_lower) {
                 Some(s) => s,
                 None => continue,
             }
@@ -562,14 +763,21 @@ pub fn read_dir_entries(
             Err(_) => continue,
         };
 
-        let is_hidden = is_hidden_entry(&entry_path, &metadata);
+        let is_hidden = is_hidden_entry(&name, &metadata);
         if !show_hidden && is_hidden {
             continue;
         }
 
+        let entry_path = item.path();
         let is_dir = metadata.is_dir();
         let size = if is_dir { 0 } else { metadata.len() };
+        let size_str = if is_dir {
+            String::new()
+        } else {
+            format_size(size)
+        };
         let modified = metadata.modified().ok().map(DateTime::<Local>::from);
+        let modified_str = format_modified(modified);
         let extension = if is_dir {
             String::new()
         } else {
@@ -579,16 +787,20 @@ pub fn read_dir_entries(
                 .unwrap_or("")
                 .to_lowercase()
         };
-        let sync_status = detect_cloud_sync(&entry_path, &metadata);
+        let is_gdrive = parent_is_gdrive || is_gdrive_entry_name(&name_lower);
+        let sync_status = detect_cloud_sync_fast(is_gdrive, &extension, &metadata);
         scored_entries.push((
             score,
             FileEntry {
                 name,
+                name_lower,
                 path: entry_path,
                 is_dir,
                 is_hidden,
                 size,
+                size_str,
                 modified,
+                modified_str,
                 extension,
                 sync_status,
             },
@@ -634,7 +846,7 @@ fn compare_entries(
         }
     };
     let ord = match sort_by {
-        SortBy::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+        SortBy::Name => a.name_lower.cmp(&b.name_lower),
         SortBy::Size => entry_size(a).cmp(&entry_size(b)),
         SortBy::Modified => a.modified.cmp(&b.modified),
     };
@@ -642,7 +854,7 @@ fn compare_entries(
         SortOrder::Asc => ord,
         SortOrder::Desc => ord.reverse(),
     };
-    ord.then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    ord.then_with(|| a.name_lower.cmp(&b.name_lower))
 }
 
 /// Sorts `entries` in-place using the active filter, sort column/order,
@@ -655,11 +867,15 @@ pub fn sort_entries(
     folder_sizes: Option<&std::collections::HashMap<PathBuf, u64>>,
     favorites: &std::collections::HashSet<PathBuf>,
 ) {
-    let has_filter = !filter.trim().is_empty();
+    let pq = PreparedQuery::new(filter);
+    let has_filter = !pq.is_empty();
     if has_filter {
         let mut scored: Vec<(i32, FileEntry)> = entries
             .drain(..)
-            .map(|e| (fuzzy_match(filter, &e.name).unwrap_or(0), e))
+            .map(|e| {
+                let s = pq.score_lower(&e.name_lower).unwrap_or(0);
+                (s, e)
+            })
             .collect();
         scored.sort_by(|(sa, a), (sb, b)| {
             compare_entries(a, b, *sa, *sb, true, sort_by, sort_order, folder_sizes)
@@ -2315,6 +2531,49 @@ mod tests {
         );
         let names_desc: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names_desc, vec!["a_large", "m_med", "z_small", "tiny.txt"]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_prepared_query_and_entry_caches() {
+        let cases = [
+            ("exe", "rustdir.exe"),
+            ("  main ", "src\\main.rs"),
+            ("rd", "rustdir"),
+            ("f_b", "foo_bar-baz.txt"),
+            ("xyz", "alpha.txt"),
+            ("tài", "tài liệu_2026.pdf"),
+            ("tl26", "tài liệu_2026.pdf"),
+            ("   ", "anything.txt"),
+        ];
+        for (q, c) in cases {
+            let pq = PreparedQuery::new(q);
+            let expected = fuzzy_match_indices(q, c).map(|(s, _)| s);
+            assert_eq!(pq.score_str(c), expected, "mismatch for q={q:?} c={c:?}");
+            assert_eq!(pq.score_lower(&c.to_lowercase()), expected, "lower mismatch for q={q:?} c={c:?}");
+        }
+
+        let root = temp_test_dir("entry_caches");
+        let sub = root.join("MySubDir");
+        fs::create_dir_all(&sub).unwrap();
+        let file = create_file(&root, "Report.TXT").unwrap();
+        fs::write(&file, vec![b'a'; 2048]).unwrap();
+
+        let entries = read_dir_entries(&root, true, "", SortBy::Name, SortOrder::Asc).unwrap();
+        assert_eq!(entries.len(), 2);
+
+        let dir_entry = &entries[0];
+        assert!(dir_entry.is_dir);
+        assert_eq!(dir_entry.name_lower, "mysubdir");
+        assert_eq!(dir_entry.size_str, "");
+        assert_eq!(dir_entry.modified_str.len(), 20);
+
+        let file_entry = &entries[1];
+        assert!(!file_entry.is_dir);
+        assert_eq!(file_entry.name_lower, "report.txt");
+        assert_eq!(file_entry.size_str, format_size(file_entry.size));
+        assert_eq!(file_entry.modified_str.len(), 20);
 
         let _ = fs::remove_dir_all(&root);
     }

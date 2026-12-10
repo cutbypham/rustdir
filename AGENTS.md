@@ -41,3 +41,10 @@ Notes:
 - **Sidebar width stability**: `egui::Panel::left("vertical_tabs")` has `.max_size(420.0)` and must not let child widgets expand the panel width unexpectedly.
 - **Cloud sync**: Support Google Drive sync status and context menu actions (including empty-area right-clicks via `is_google_drive_path`); do not add OneDrive sync status handling.
 - **Safe deletion**: `Del` moves items to the Windows Recycle Bin without a confirmation modal and supports undo (`Ctrl+Z`).
+
+## Release / Ship
+
+When the user says **ship**:
+1. Bump the patch version in `Cargo.toml` and run `cargo check --offline` and `cargo test --offline` (also updates `Cargo.lock`).
+2. Commit the release (`Release vX.Y.Z: ...`), create tag `vX.Y.Z`, and push both `HEAD` and the tag to `origin`.
+3. Build `cargo build --release --offline`, update the local executable at `$env:LOCALAPPDATA\Programs\RustDir\rustdir.exe` (stopping any running `rustdir` process first or renaming `rustdir.exe` to `rustdir.exe.old`), and relaunch `rustdir.exe`.

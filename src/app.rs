@@ -2,12 +2,14 @@ use crate::fs_ops::{
     self, CloudSyncStatus, DriveInfo, FileEntry, SortBy, SortOrder, TaskProgress, UpdateInfo,
     compute_dir_size, format_drive_free_gb, format_drive_free_total_gb, format_size,
     fuzzy_match_indices, is_google_drive_path, path_breadcrumbs, read_dir_entries,
-    restore_from_trash, search_dir_recursive,
+    restore_from_trash,
 };
 use eframe::egui;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Condvar, Mutex};
 
 // Chrome Material 3 Dark palette
 const ACCENT_BLUE: egui::Color32 = egui::Color32::from_rgb(138, 180, 248); // #8AB4F8
@@ -219,15 +221,27 @@ fn highlighted_name_job(
         ..Default::default()
     };
 
-    job.append(&format!("{icon} "), 0.0, normal_fmt.clone());
+    if query.trim().is_empty() {
+        let mut full = String::with_capacity(icon.len() + 1 + name.len());
+        if !icon.is_empty() {
+            full.push_str(icon);
+            full.push(' ');
+        }
+        full.push_str(name);
+        job.append(&full, 0.0, normal_fmt);
+        return job;
+    }
 
-    let matched_indices: HashSet<usize> = if query.trim().is_empty() {
-        HashSet::new()
+    if !icon.is_empty() {
+        job.append(icon, 0.0, normal_fmt.clone());
+        job.append(" ", 0.0, normal_fmt.clone());
     } else {
-        fuzzy_match_indices(query, name)
-            .map(|(_, idxs)| idxs.into_iter().collect())
-            .unwrap_or_default()
-    };
+        job.append(" ", 0.0, normal_fmt.clone());
+    }
+
+    let matched_indices: Vec<usize> = fuzzy_match_indices(query, name)
+        .map(|(_, idxs)| idxs)
+        .unwrap_or_default();
 
     if matched_indices.is_empty() {
         job.append(name, 0.0, normal_fmt);
@@ -249,8 +263,12 @@ fn highlighted_name_job(
 
     let mut run = String::new();
     let mut run_is_match = false;
+    let mut match_cursor = 0usize;
     for (idx, ch) in name.chars().enumerate() {
-        let is_m = matched_indices.contains(&idx);
+        while match_cursor < matched_indices.len() && matched_indices[match_cursor] < idx {
+            match_cursor += 1;
+        }
+        let is_m = match_cursor < matched_indices.len() && matched_indices[match_cursor] == idx;
         if idx == 0 {
             run_is_match = is_m;
             run.push(ch);
@@ -569,6 +587,10 @@ fn is_video_ext(ext: &str) -> bool {
 }
 
 fn extract_video_thumbnail(path: &Path) -> Option<image::DynamicImage> {
+    static FFMPEG_MISSING: AtomicBool = AtomicBool::new(false);
+    if FFMPEG_MISSING.load(Ordering::Relaxed) {
+        return None;
+    }
     let run_ffmpeg = |seek: &str| -> Option<Vec<u8>> {
         let mut cmd = std::process::Command::new("ffmpeg");
         cmd.args([
@@ -597,7 +619,15 @@ fn extract_video_thumbnail(path: &Path) -> Option<image::DynamicImage> {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        let out = cmd.output().ok()?;
+        let out = match cmd.output() {
+            Ok(o) => o,
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    FFMPEG_MISSING.store(true, Ordering::Relaxed);
+                }
+                return None;
+            }
+        };
         if out.status.success() && !out.stdout.is_empty() {
             Some(out.stdout)
         } else {
@@ -607,6 +637,63 @@ fn extract_video_thumbnail(path: &Path) -> Option<image::DynamicImage> {
 
     let bytes = run_ffmpeg("00:00:01").or_else(|| run_ffmpeg("00:00:00"))?;
     image::load_from_memory(&bytes).ok()
+}
+
+struct WorkStack<T> {
+    state: Mutex<(VecDeque<T>, bool)>,
+    cvar: Condvar,
+}
+
+impl<T> WorkStack<T> {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new((VecDeque::new(), false)),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn push_batch_lifo(&self, items: Vec<T>) {
+        if items.is_empty() {
+            return;
+        }
+        let Ok(mut guard) = self.state.lock() else {
+            return;
+        };
+        if guard.1 {
+            return;
+        }
+        for item in items.into_iter().rev() {
+            guard.0.push_back(item);
+        }
+        self.cvar.notify_all();
+    }
+
+    fn clear(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.0.clear();
+        }
+    }
+
+    fn close(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.1 = true;
+            guard.0.clear();
+            self.cvar.notify_all();
+        }
+    }
+
+    fn pop(&self) -> Option<T> {
+        let mut guard = self.state.lock().ok()?;
+        loop {
+            if let Some(item) = guard.0.pop_back() {
+                return Some(item);
+            }
+            if guard.1 {
+                return None;
+            }
+            guard = self.cvar.wait(guard).ok()?;
+        }
+    }
 }
 
 struct DropMenuState {
@@ -638,19 +725,19 @@ pub struct FileManagerApp {
     status_message: String,
     status_is_error: bool,
 
-    search_gen: u64,
-    search_in_flight: bool,
+    search_gen: Arc<AtomicU64>,
     search_rx: Option<Receiver<(u64, usize, Vec<FileEntry>)>>,
 
     folder_sizes: HashMap<PathBuf, u64>,
     folder_size_requested: HashSet<PathBuf>,
-    dir_size_tx: Sender<PathBuf>,
+    dir_size_queue: Arc<WorkStack<PathBuf>>,
     dir_size_rx: Receiver<(PathBuf, u64)>,
 
     thumb_cache: HashMap<PathBuf, egui::TextureHandle>,
     thumb_requested: HashSet<PathBuf>,
-    thumb_tx: Sender<PathBuf>,
+    thumb_queue: Arc<WorkStack<PathBuf>>,
     thumb_rx: Receiver<(PathBuf, egui::ColorImage)>,
+    egui_ctx: egui::Context,
     view_mode: ActiveViewMode,
 
     tabs_width: f32,
@@ -737,93 +824,111 @@ impl FileManagerApp {
             .copied()
             .unwrap_or(ActiveViewMode::Details);
 
-        let (dir_size_tx, worker_rx) = mpsc::channel::<PathBuf>();
+        let dir_size_queue = Arc::new(WorkStack::<PathBuf>::new());
         let (worker_tx, dir_size_rx) = mpsc::channel::<(PathBuf, u64)>();
-        std::thread::spawn(move || {
-            while let Ok(dir) = worker_rx.recv() {
-                let sz = compute_dir_size(&dir);
-                if worker_tx.send((dir, sz)).is_err() {
-                    break;
+        let dir_workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 4))
+            .unwrap_or(4);
+        for _ in 0..dir_workers {
+            let q = Arc::clone(&dir_size_queue);
+            let tx = worker_tx.clone();
+            let ctx_rep = cc.egui_ctx.clone();
+            std::thread::spawn(move || {
+                while let Some(dir) = q.pop() {
+                    let sz = compute_dir_size(&dir);
+                    if tx.send((dir, sz)).is_err() {
+                        break;
+                    }
+                    ctx_rep.request_repaint();
                 }
-            }
-        });
+            });
+        }
+        drop(worker_tx);
 
         let thumb_cache_dir = dirs::data_local_dir().map(|d| d.join("RustDir").join("thumbs"));
         if let Some(dir) = &thumb_cache_dir {
             let _ = std::fs::create_dir_all(dir);
         }
 
-        let (thumb_tx, thumb_worker_rx) = mpsc::channel::<PathBuf>();
+        let thumb_queue = Arc::new(WorkStack::<PathBuf>::new());
         let (thumb_worker_tx, thumb_rx) = mpsc::channel::<(PathBuf, egui::ColorImage)>();
-        std::thread::spawn(move || {
-            let cache_path_for = |p: &Path| -> Option<PathBuf> {
-                let dir = thumb_cache_dir.as_ref()?;
-                let meta = std::fs::metadata(p).ok()?;
-                let mtime = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let mut h: u64 = 0xcbf29ce484222325;
-                for &b in p.to_string_lossy().as_bytes() {
-                    h ^= b as u64;
-                    h = h.wrapping_mul(0x100000001b3);
-                }
-                for b in meta.len().to_le_bytes() {
-                    h ^= b as u64;
-                    h = h.wrapping_mul(0x100000001b3);
-                }
-                for b in mtime.to_le_bytes() {
-                    h ^= b as u64;
-                    h = h.wrapping_mul(0x100000001b3);
-                }
-                Some(dir.join(format!("{h:016x}.png")))
-            };
-
-            while let Ok(path) = thumb_worker_rx.recv() {
-                let cache_path = cache_path_for(&path);
-                let cached_img = cache_path
-                    .as_ref()
-                    .filter(|cp| cp.exists())
-                    .and_then(|cp| image::open(cp).ok());
-
-                let dyn_img = if let Some(img) = cached_img {
-                    Some(img)
-                } else {
-                    let ext = path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("")
-                        .to_lowercase();
-                    let loaded = if is_video_ext(&ext) {
-                        extract_video_thumbnail(&path)
-                    } else {
-                        let too_big = std::fs::metadata(&path)
-                            .is_ok_and(|m| m.len() > 30 * 1024 * 1024);
-                        if too_big {
-                            None
-                        } else {
-                            image::open(&path).ok().map(|img| img.thumbnail(280, 280))
-                        }
-                    };
-                    if let (Some(img), Some(cp)) = (&loaded, &cache_path) {
-                        let _ = img.save(cp);
+        for _ in 0..2 {
+            let q = Arc::clone(&thumb_queue);
+            let tx = thumb_worker_tx.clone();
+            let cache_dir = thumb_cache_dir.clone();
+            let ctx_rep = cc.egui_ctx.clone();
+            std::thread::spawn(move || {
+                let cache_path_for = |p: &Path| -> Option<PathBuf> {
+                    let dir = cache_dir.as_ref()?;
+                    let meta = std::fs::metadata(p).ok()?;
+                    let mtime = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let mut h: u64 = 0xcbf29ce484222325;
+                    for &b in p.to_string_lossy().as_bytes() {
+                        h ^= b as u64;
+                        h = h.wrapping_mul(0x100000001b3);
                     }
-                    loaded
+                    for b in meta.len().to_le_bytes() {
+                        h ^= b as u64;
+                        h = h.wrapping_mul(0x100000001b3);
+                    }
+                    for b in mtime.to_le_bytes() {
+                        h ^= b as u64;
+                        h = h.wrapping_mul(0x100000001b3);
+                    }
+                    Some(dir.join(format!("{h:016x}.png")))
                 };
 
-                if let Some(thumb) = dyn_img {
-                    let rgba = thumb.to_rgba8();
-                    let size = [rgba.width() as usize, rgba.height() as usize];
-                    let color_img =
-                        egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-                    if thumb_worker_tx.send((path, color_img)).is_err() {
-                        break;
+                while let Some(path) = q.pop() {
+                    let cache_path = cache_path_for(&path);
+                    let cached_img = cache_path
+                        .as_ref()
+                        .filter(|cp| cp.exists())
+                        .and_then(|cp| image::open(cp).ok());
+
+                    let dyn_img = if let Some(img) = cached_img {
+                        Some(img)
+                    } else {
+                        let ext = path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .unwrap_or("")
+                            .to_lowercase();
+                        let loaded = if is_video_ext(&ext) {
+                            extract_video_thumbnail(&path)
+                        } else {
+                            let too_big = std::fs::metadata(&path)
+                                .is_ok_and(|m| m.len() > 30 * 1024 * 1024);
+                            if too_big {
+                                None
+                            } else {
+                                image::open(&path).ok().map(|img| img.thumbnail(280, 280))
+                            }
+                        };
+                        if let (Some(img), Some(cp)) = (&loaded, &cache_path) {
+                            let _ = img.save(cp);
+                        }
+                        loaded
+                    };
+
+                    if let Some(thumb) = dyn_img {
+                        let rgba = thumb.to_rgba8();
+                        let size = [rgba.width() as usize, rgba.height() as usize];
+                        let color_img =
+                            egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                        if tx.send((path, color_img)).is_err() {
+                            break;
+                        }
+                        ctx_rep.request_repaint();
                     }
                 }
-            }
-        });
+            });
+        }
+        drop(thumb_worker_tx);
 
         let mut app = Self {
             tabs,
@@ -843,17 +948,17 @@ impl FileManagerApp {
             show_undo_toast: false,
             status_message: "Ready".to_string(),
             status_is_error: false,
-            search_gen: 0,
-            search_in_flight: false,
+            search_gen: Arc::new(AtomicU64::new(0)),
             search_rx: None,
             folder_sizes: HashMap::new(),
             folder_size_requested: HashSet::new(),
-            dir_size_tx,
+            dir_size_queue,
             dir_size_rx,
             thumb_cache: HashMap::new(),
             thumb_requested: HashSet::new(),
-            thumb_tx,
+            thumb_queue,
             thumb_rx,
+            egui_ctx: cc.egui_ctx.clone(),
             view_mode: init_view_mode,
             tabs_width: session.tabs_width,
             pinned_height: session.pinned_height,
@@ -1193,21 +1298,29 @@ impl FileManagerApp {
         };
 
         if is_recursive && has_filter {
-            self.search_gen += 1;
-            let gen_id = self.search_gen;
+            let gen_id = self.search_gen.fetch_add(1, Ordering::Relaxed) + 1;
+            let active_gen = Arc::clone(&self.search_gen);
+            let ctx_rep = self.egui_ctx.clone();
             let tab_idx = self.active_tab;
             let (tx, rx) = mpsc::channel();
             self.search_rx = Some(rx);
-            self.search_in_flight = true;
             self.set_status("Searching subfolders...", false);
 
             std::thread::spawn(move || {
-                let entries = search_dir_recursive(&cur_path, show_hidden, &filter_str, 300);
-                let _ = tx.send((gen_id, tab_idx, entries));
+                let entries = fs_ops::search_dir_recursive_cancel(
+                    &cur_path,
+                    show_hidden,
+                    &filter_str,
+                    300,
+                    || active_gen.load(Ordering::Relaxed) != gen_id,
+                );
+                if active_gen.load(Ordering::Relaxed) == gen_id {
+                    let _ = tx.send((gen_id, tab_idx, entries));
+                    ctx_rep.request_repaint();
+                }
             });
         } else {
-            self.search_gen += 1;
-            self.search_in_flight = false;
+            self.search_gen.fetch_add(1, Ordering::Relaxed);
             self.search_rx = None;
             let res = read_dir_entries(&cur_path, show_hidden, &filter_str, sort_by, sort_order);
             match res {
@@ -1225,13 +1338,17 @@ impl FileManagerApp {
                         fs_ops::sort_entries_by_favorites(&mut entries, &self.favorites);
                     }
                     let count = entries.len();
+                    let mut new_dirs = Vec::new();
                     for e in &entries {
                         if e.is_dir
                             && !self.folder_sizes.contains_key(&e.path)
                             && self.folder_size_requested.insert(e.path.clone())
                         {
-                            let _ = self.dir_size_tx.send(e.path.clone());
+                            new_dirs.push(e.path.clone());
                         }
+                    }
+                    if !new_dirs.is_empty() {
+                        self.dir_size_queue.push_batch_lifo(new_dirs);
                     }
                     self.tabs[self.active_tab].entries = std::sync::Arc::new(entries);
                     self.set_status(format!("{count} items"), false);
@@ -1282,6 +1399,7 @@ impl FileManagerApp {
     fn refresh_all(&mut self) {
         self.last_drives_mask = fs_ops::drives_bitmask();
         self.drives = fs_ops::list_drives();
+        self.dir_size_queue.clear();
         self.folder_sizes.clear();
         self.folder_size_requested.clear();
         self.reload_active_tab();
@@ -3574,14 +3692,30 @@ impl FileManagerApp {
                     let cur = self.tab().current_path.clone();
                     self.path_sorts
                         .insert(cur, (self.sort_by, self.sort_order));
-                    self.reload_active_tab();
+                    let is_rec_search =
+                        self.tab().recursive_search && !self.tab().filter.trim().is_empty();
+                    if is_rec_search {
+                        self.reload_active_tab_filter_only();
+                    } else {
+                        let sort_by = self.sort_by;
+                        let sort_order = self.sort_order;
+                        let tab = &mut self.tabs[self.active_tab];
+                        let entries = std::sync::Arc::make_mut(&mut tab.entries);
+                        fs_ops::sort_entries(
+                            entries,
+                            &tab.filter,
+                            sort_by,
+                            sort_order,
+                            Some(&self.folder_sizes),
+                            &self.favorites,
+                        );
+                    }
                     self.save_session();
                 }
                 ui.add_space(2.0);
 
                 // Rows
                 let entries = std::sync::Arc::clone(&self.tab().entries);
-                let selected_set = self.tab().selected.clone();
                 let active_filter = self.tab().filter.clone();
                 let last_clicked_path = self.tab().last_clicked.clone();
                 let mut row_rects: Vec<(PathBuf, egui::Rect)> = Vec::new();
@@ -3704,13 +3838,15 @@ impl FileManagerApp {
                                 );
                             }
 
+                            let mut new_thumbs: Vec<PathBuf> = Vec::new();
                             for rr in &river_rows[first_vis..last_vis.max(first_vis)] {
                                 let row_h = rr.height;
                                 ui.horizontal_top(|ui| {
                                     ui.spacing_mut().item_spacing.x = tile_gap;
                                     for (offset, entry) in entries[rr.start..rr.end].iter().enumerate() {
                                         let tile_w = rr.widths[offset];
-                                        let is_selected = selected_set.contains(&entry.path);
+                                        let is_selected =
+                                            self.tabs[self.active_tab].selected.contains(&entry.path);
                                         let (tile_rect, tile_resp) = ui.allocate_exact_size(
                                             egui::vec2(tile_w, row_h),
                                             egui::Sense::click_and_drag(),
@@ -3743,7 +3879,7 @@ impl FileManagerApp {
                                             && !self.thumb_cache.contains_key(&entry.path)
                                             && self.thumb_requested.insert(entry.path.clone())
                                         {
-                                            let _ = self.thumb_tx.send(entry.path.clone());
+                                            new_thumbs.push(entry.path.clone());
                                         }
 
                                         let p = ui.painter();
@@ -3961,6 +4097,9 @@ impl FileManagerApp {
                                     }
                                 });
                             }
+                            if !new_thumbs.is_empty() {
+                                self.thumb_queue.push_batch_lifo(new_thumbs);
+                            }
 
                             let total_h = river_rows
                                 .last()
@@ -4005,19 +4144,17 @@ impl FileManagerApp {
                             }
                             for row_idx in row_range {
                                 let entry = &entries[row_idx];
-                            let is_selected = selected_set.contains(&entry.path);
+                            let is_selected =
+                                self.tabs[self.active_tab].selected.contains(&entry.path);
                             let icon = entry_icon(entry);
-                            let mod_str = entry
-                                .modified
-                                .map(|m| m.format("%Y-%m-%d  %I:%M %p").to_string())
-                                .unwrap_or_else(|| "—".to_string());
-                            let size_str = if entry.is_dir {
-                                self.folder_sizes
-                                    .get(&entry.path)
-                                    .map(|&s| format_size(s))
-                                    .unwrap_or_else(|| "...".to_string())
+                            let mod_str: &str = &entry.modified_str;
+                            let size_cow: std::borrow::Cow<'_, str> = if entry.is_dir {
+                                match self.folder_sizes.get(&entry.path) {
+                                    Some(&s) => std::borrow::Cow::Owned(format_size(s)),
+                                    None => std::borrow::Cow::Borrowed("..."),
+                                }
                             } else {
-                                format_size(entry.size)
+                                std::borrow::Cow::Borrowed(&entry.size_str)
                             };
 
                             let row_id = ui.scope_id().with(("detail_row", row_idx));
@@ -4115,7 +4252,8 @@ impl FileManagerApp {
                                                 ui.set_max_width(size_w);
                                                 ui.add(
                                                     egui::Label::new(
-                                                        egui::RichText::new(size_str).size(11.5),
+                                                        egui::RichText::new(size_cow.into_owned())
+                                                            .size(11.5),
                                                     )
                                                     .truncate(),
                                                 );
@@ -4686,8 +4824,17 @@ impl FileManagerApp {
     }
 }
 
+impl Drop for FileManagerApp {
+    fn drop(&mut self) {
+        self.dir_size_queue.close();
+        self.thumb_queue.close();
+    }
+}
+
 impl eframe::App for FileManagerApp {
     fn on_exit(&mut self) {
+        self.dir_size_queue.close();
+        self.thumb_queue.close();
         self.save_session();
     }
 
@@ -4767,7 +4914,7 @@ impl eframe::App for FileManagerApp {
                     self.task_progress = None;
                 }
                 Err(mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint();
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
                 }
             }
         }
@@ -4806,7 +4953,7 @@ impl eframe::App for FileManagerApp {
                     self.update_check_rx = None;
                 }
                 Err(mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint();
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
                 }
             }
         }
@@ -4832,7 +4979,7 @@ impl eframe::App for FileManagerApp {
                     self.task_progress = None;
                 }
                 Err(mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint();
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
                 }
             }
         }
@@ -4885,7 +5032,7 @@ impl eframe::App for FileManagerApp {
                     self.task_progress = None;
                 }
                 Err(mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint();
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
                 }
             }
         }
@@ -4896,11 +5043,6 @@ impl eframe::App for FileManagerApp {
                 egui::TextureOptions::LINEAR,
             );
             self.thumb_cache.insert(path, tex);
-        }
-        if self.folder_sizes.len() < self.folder_size_requested.len()
-            || self.thumb_cache.len() < self.thumb_requested.len()
-        {
-            ctx.request_repaint();
         }
 
         // Fast lazy auto-refresh when files are added/removed/renamed externally
@@ -4917,19 +5059,22 @@ impl eframe::App for FileManagerApp {
             let cur_mtime = std::fs::metadata(&self.tab().current_path)
                 .and_then(|m| m.modified())
                 .ok();
-            let any_syncing = self
+            let active_syncing = self
                 .tab()
                 .entries
                 .iter()
-                .any(|e| e.sync_status == CloudSyncStatus::Syncing)
-                || self.tab().ancestor_columns.iter().any(|(_, items)| {
-                    items
-                        .iter()
-                        .any(|e| e.sync_status == CloudSyncStatus::Syncing)
-                });
-            if cur_mtime != self.last_dir_mtime || any_syncing {
+                .any(|e| e.sync_status == CloudSyncStatus::Syncing);
+            let ancestor_syncing = self.tab().ancestor_columns.iter().any(|(_, items)| {
+                items
+                    .iter()
+                    .any(|e| e.sync_status == CloudSyncStatus::Syncing)
+            });
+            if ancestor_syncing || (cur_mtime != self.last_dir_mtime && cur_mtime.is_none()) {
                 self.last_dir_mtime = cur_mtime;
                 self.reload_active_tab();
+            } else if cur_mtime != self.last_dir_mtime || active_syncing {
+                self.last_dir_mtime = cur_mtime;
+                self.reload_active_tab_filter_only();
             }
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(300));
@@ -4941,16 +5086,13 @@ impl eframe::App for FileManagerApp {
             }
         }
         if let Some((gen_id, tab_idx, mut entries)) = completed_search {
-            if gen_id == self.search_gen && tab_idx < self.tabs.len() {
+            if gen_id == self.search_gen.load(Ordering::Relaxed) && tab_idx < self.tabs.len() {
                 fs_ops::sort_entries_by_favorites(&mut entries, &self.favorites);
                 let count = entries.len();
                 self.tabs[tab_idx].entries = std::sync::Arc::new(entries);
-                self.search_in_flight = false;
+                self.search_rx = None;
                 self.set_status(format!("{count} matches (with subfolders)"), false);
             }
-        }
-        if self.search_in_flight {
-            ctx.request_repaint();
         }
 
         let mut actions = Vec::new();
@@ -5292,17 +5434,19 @@ impl eframe::App for FileManagerApp {
             });
 
         // External files dropped from Windows Explorer
-        let cur_tab_dir = self.tab().current_path.clone();
-        let external_dropped: Vec<PathBuf> = ctx.input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .map(|f| f.path().to_path_buf())
-                .filter(|p| p != &cur_tab_dir && p.parent() != Some(cur_tab_dir.as_path()))
-                .collect()
-        });
-        if !external_dropped.is_empty() {
-            actions.push(PendingAction::CopyTo(external_dropped, cur_tab_dir));
+        if ctx.input(|i| !i.raw.dropped_files.is_empty()) {
+            let cur_tab_dir = self.tab().current_path.clone();
+            let external_dropped: Vec<PathBuf> = ctx.input(|i| {
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .map(|f| f.path().to_path_buf())
+                    .filter(|p| p != &cur_tab_dir && p.parent() != Some(cur_tab_dir.as_path()))
+                    .collect()
+            });
+            if !external_dropped.is_empty() {
+                actions.push(PendingAction::CopyTo(external_dropped, cur_tab_dir));
+            }
         }
 
         // Handoff to native Windows OLE drag-and-drop when cursor leaves window
