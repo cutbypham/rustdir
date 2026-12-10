@@ -622,6 +622,18 @@ pub fn read_dir_entries(
     Ok(scored_entries.into_iter().map(|(_, e)| e).collect())
 }
 
+/// Stable-sorts `entries` so that favorited items always appear at the very top
+/// (above all non-favorited folders and files), regardless of the active sort.
+pub fn sort_entries_by_favorites(
+    entries: &mut [FileEntry],
+    favorites: &std::collections::HashSet<PathBuf>,
+) {
+    if favorites.is_empty() {
+        return;
+    }
+    entries.sort_by_key(|e| !favorites.contains(&e.path));
+}
+
 
 
 pub fn path_breadcrumbs(path: &Path) -> Vec<(String, PathBuf)> {
@@ -2173,5 +2185,41 @@ mod tests {
         assert!(is_newer_version("v0.2.1", "0.2.0"));
         assert!(!is_newer_version("v0.2.0", "0.2.0"));
         assert!(!is_newer_version("v0.1.9", "0.2.0"));
+    }
+
+    #[test]
+    fn test_sort_entries_by_favorites() {
+        let root = temp_test_dir("favorites_sort");
+        let dir_a = root.join("alpha_dir");
+        let dir_z = root.join("zeta_dir");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_z).unwrap();
+        let _file_b = create_file(&root, "beta.txt").unwrap();
+        let file_m = create_file(&root, "mid.txt").unwrap();
+
+        let mut favs = std::collections::HashSet::new();
+        favs.insert(dir_z.clone());
+        favs.insert(file_m.clone());
+
+        for (sort_by, sort_order) in [
+            (SortBy::Name, SortOrder::Asc),
+            (SortBy::Name, SortOrder::Desc),
+            (SortBy::Modified, SortOrder::Asc),
+            (SortBy::Modified, SortOrder::Desc),
+            (SortBy::Size, SortOrder::Asc),
+            (SortBy::Size, SortOrder::Desc),
+        ] {
+            let mut entries =
+                read_dir_entries(&root, true, "", sort_by, sort_order).unwrap();
+            sort_entries_by_favorites(&mut entries, &favs);
+            let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+            // Favorited folder & file must both appear above non-favorited folder & file
+            assert_eq!(names[0], "zeta_dir", "failed for {sort_by:?} {sort_order:?}");
+            assert_eq!(names[1], "mid.txt", "failed for {sort_by:?} {sort_order:?}");
+            assert_eq!(names[2], "alpha_dir", "failed for {sort_by:?} {sort_order:?}");
+            assert_eq!(names[3], "beta.txt", "failed for {sort_by:?} {sort_order:?}");
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

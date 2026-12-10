@@ -131,6 +131,7 @@ enum PendingAction {
     DownloadUpdate(UpdateInfo),
     OpenRecycleBin,
     Refresh,
+    SetFavorite(Vec<PathBuf>, bool),
 }
 
 #[derive(Debug, Clone)]
@@ -378,6 +379,7 @@ struct SessionData {
     window: WindowPrefs,
     path_sorts: HashMap<PathBuf, (SortBy, SortOrder)>,
     path_views: HashMap<PathBuf, ActiveViewMode>,
+    favorites: HashSet<PathBuf>,
 }
 
 fn sort_to_str(by: SortBy, order: SortOrder) -> (&'static str, &'static str) {
@@ -419,6 +421,7 @@ fn save_session_to(
     window: &WindowPrefs,
     path_sorts: &HashMap<PathBuf, (SortBy, SortOrder)>,
     path_views: &HashMap<PathBuf, ActiveViewMode>,
+    favorites: &HashSet<PathBuf>,
 ) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -446,6 +449,11 @@ fn save_session_to(
         };
         out.push_str(&format!("view|{v}|{}\n", dir.display()));
     }
+    let mut sorted_favs: Vec<_> = favorites.iter().collect();
+    sorted_favs.sort();
+    for fav in sorted_favs {
+        out.push_str(&format!("fav|{}\n", fav.display()));
+    }
     let _ = std::fs::write(path, out);
 }
 
@@ -460,6 +468,7 @@ fn load_session_from(path: &Path) -> Option<SessionData> {
     let mut tabs = Vec::new();
     let mut path_sorts = HashMap::new();
     let mut path_views = HashMap::new();
+    let mut favorites = HashSet::new();
     let mut next_id = 1u64;
 
     for line in content.lines() {
@@ -522,6 +531,11 @@ fn load_session_from(path: &Path) -> Option<SessionData> {
                     path_sorts.insert(PathBuf::from(dir.trim()), pair);
                 }
             }
+        } else if let Some(rest) = line.strip_prefix("fav|") {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                favorites.insert(PathBuf::from(trimmed));
+            }
         }
     }
 
@@ -539,6 +553,7 @@ fn load_session_from(path: &Path) -> Option<SessionData> {
             window,
             path_sorts,
             path_views,
+            favorites,
         })
     }
 }
@@ -645,6 +660,7 @@ pub struct FileManagerApp {
     window_prefs: WindowPrefs,
     path_sorts: HashMap<PathBuf, (SortBy, SortOrder)>,
     path_views: HashMap<PathBuf, ActiveViewMode>,
+    favorites: HashSet<PathBuf>,
 
     drag_payload: Option<Vec<PathBuf>>,
     drop_menu: Option<DropMenuState>,
@@ -662,6 +678,8 @@ pub struct FileManagerApp {
     update_available: Option<UpdateInfo>,
     update_check_rx: Option<Receiver<(bool, Result<Option<UpdateInfo>, String>)>>,
     update_download_rx: Option<Receiver<Result<PathBuf, String>>>,
+    ctrl_w_hold_start: Option<std::time::Instant>,
+    ctrl_w_hold_triggered: bool,
 }
 
 impl FileManagerApp {
@@ -702,6 +720,7 @@ impl FileManagerApp {
                 window: WindowPrefs::default(),
                 path_sorts: HashMap::new(),
                 path_views: HashMap::new(),
+                favorites: HashSet::new(),
             });
         let tabs = session.tabs;
         let active_tab = session.active_tab;
@@ -843,6 +862,7 @@ impl FileManagerApp {
             window_prefs: session.window,
             path_sorts: session.path_sorts,
             path_views: session.path_views,
+            favorites: session.favorites,
             drag_payload: None,
             drop_menu: None,
             marquee_start: None,
@@ -859,6 +879,8 @@ impl FileManagerApp {
             update_available: None,
             update_check_rx: None,
             update_download_rx: None,
+            ctrl_w_hold_start: None,
+            ctrl_w_hold_triggered: false,
         };
 
         app.reload_active_tab();
@@ -887,6 +909,7 @@ impl FileManagerApp {
                 &self.window_prefs,
                 &self.path_sorts,
                 &self.path_views,
+                &self.favorites,
             );
         }
     }
@@ -1188,7 +1211,8 @@ impl FileManagerApp {
             self.search_rx = None;
             let res = read_dir_entries(&cur_path, show_hidden, &filter_str, sort_by, sort_order);
             match res {
-                Ok(entries) => {
+                Ok(mut entries) => {
+                    fs_ops::sort_entries_by_favorites(&mut entries, &self.favorites);
                     let count = entries.len();
                     for e in &entries {
                         if e.is_dir
@@ -1225,8 +1249,9 @@ impl FileManagerApp {
                 .get(&dir_path)
                 .copied()
                 .unwrap_or((SortBy::Name, SortOrder::Asc));
-            let entries = read_dir_entries(&dir_path, show_hidden, "", s_by, s_ord)
+            let mut entries = read_dir_entries(&dir_path, show_hidden, "", s_by, s_ord)
                 .unwrap_or_default();
+            fs_ops::sort_entries_by_favorites(&mut entries, &self.favorites);
             cols.push((dir_path, entries));
         }
         self.tabs[self.active_tab].ancestor_columns = std::sync::Arc::new(cols);
@@ -1630,6 +1655,30 @@ impl FileManagerApp {
                 }
             }
             PendingAction::Refresh => self.refresh_all(),
+            PendingAction::SetFavorite(paths, add) => {
+                let mut changed = 0usize;
+                for p in paths {
+                    let did = if add {
+                        self.favorites.insert(p)
+                    } else {
+                        self.favorites.remove(&p)
+                    };
+                    if did {
+                        changed += 1;
+                    }
+                }
+                if changed > 0 {
+                    self.save_session();
+                    self.reload_active_tab_inner(true);
+                    let msg = match (add, changed) {
+                        (true, 1) => "Added to favorites".to_string(),
+                        (true, n) => format!("Added {n} items to favorites"),
+                        (false, 1) => "Removed from favorites".to_string(),
+                        (false, n) => format!("Removed {n} items from favorites"),
+                    };
+                    self.set_status(msg, false);
+                }
+            }
             PendingAction::ShellVerb(p, verb) => {
                 fs_ops::invoke_shell_verb(&p, verb);
                 self.set_status(format!("Running '{verb}'..."), false);
@@ -1737,12 +1786,14 @@ impl FileManagerApp {
         let mut new_tab_dir = None;
         let mut reopen_closed = false;
         let mut close_active = false;
+        let mut holding_ctrl_w = false;
         let mut cycle_tab = 0isize;
         let mut filter_modified = false;
         let mut thumb_zoom_delta = 0.0f32;
 
         ctx.input(|i| {
             let ctrl = i.modifiers.ctrl || i.modifiers.command;
+            holding_ctrl_w = ctrl && !i.modifiers.alt && i.key_down(egui::Key::W);
 
             if i.key_pressed(egui::Key::F5) {
                 actions.push(PendingAction::Refresh);
@@ -1978,6 +2029,40 @@ impl FileManagerApp {
         }
         if close_active {
             self.close_tab(self.active_tab, false);
+        }
+        if holding_ctrl_w && self.tab().pinned {
+            if self.ctrl_w_hold_start.is_none() && !self.ctrl_w_hold_triggered {
+                self.ctrl_w_hold_start = Some(std::time::Instant::now());
+            }
+            if let Some(start) = self.ctrl_w_hold_start {
+                let elapsed = start.elapsed().as_secs_f32();
+                if elapsed >= 3.0 {
+                    let unpinned_count = self.tabs.iter().filter(|t| !t.pinned).count();
+                    self.close_other_tabs(self.active_tab);
+                    self.ctrl_w_hold_start = None;
+                    self.ctrl_w_hold_triggered = true;
+                    let msg = if unpinned_count > 0 {
+                        format!("Closed {unpinned_count} unpinned tab(s)")
+                    } else {
+                        "No unpinned tabs to close".to_string()
+                    };
+                    self.set_status(msg, false);
+                } else {
+                    let remaining = (3.0 - elapsed).max(0.0);
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                    self.set_status(
+                        format!("Hold Ctrl+W ({remaining:.1}s) to close all unpinned tabs..."),
+                        false,
+                    );
+                }
+            }
+        } else {
+            if self.ctrl_w_hold_start.take().is_some() {
+                self.set_status("Ready", false);
+            }
+            if !holding_ctrl_w {
+                self.ctrl_w_hold_triggered = false;
+            }
         }
         if cycle_tab != 0 && self.tabs.len() > 1 {
             let len = self.tabs.len() as isize;
@@ -2895,6 +2980,14 @@ impl FileManagerApp {
                                                 )
                                                 .on_hover_text(tip);
                                             }
+                                            if self.favorites.contains(&item.path) {
+                                                ui.label(
+                                                    egui::RichText::new("★")
+                                                        .size(11.0)
+                                                        .color(egui::Color32::from_rgb(250, 204, 21)),
+                                                )
+                                                .on_hover_text("Favorite (pinned to top)");
+                                            }
                                             ui.add(egui::Label::new(name_job).truncate());
                                         });
                                     });
@@ -3030,6 +3123,16 @@ impl FileManagerApp {
         }
         if entry.sync_status != CloudSyncStatus::None {
             Self::show_gdrive_menu_items(ui, &entry.path, actions);
+        }
+        let all_fav = targets.iter().all(|p| self.favorites.contains(p));
+        let fav_label = if all_fav {
+            "★ Remove from Favorites"
+        } else {
+            "☆ Add to Favorites"
+        };
+        if ui.button(fav_label).clicked() {
+            actions.push(PendingAction::SetFavorite(targets.clone(), !all_fav));
+            ui.close();
         }
         ui.separator();
         if ui.button("Copy (Ctrl+C)").clicked() {
@@ -3743,6 +3846,18 @@ impl FileManagerApp {
                                                 color,
                                             );
                                         }
+                                        if self.favorites.contains(&entry.path) {
+                                            p.text(
+                                                egui::pos2(
+                                                    tile_rect.right() - 6.0,
+                                                    tile_rect.top() + 5.0,
+                                                ),
+                                                egui::Align2::RIGHT_TOP,
+                                                "★",
+                                                egui::FontId::proportional(12.0),
+                                                egui::Color32::from_rgb(250, 204, 21),
+                                            );
+                                        }
 
                                         p.rect_stroke(
                                             tile_rect,
@@ -3939,6 +4054,14 @@ impl FileManagerApp {
                                                             .color(color),
                                                     )
                                                     .on_hover_text(tip);
+                                                }
+                                                if self.favorites.contains(&entry.path) {
+                                                    ui.label(
+                                                        egui::RichText::new("★")
+                                                            .size(11.5)
+                                                            .color(egui::Color32::from_rgb(250, 204, 21)),
+                                                    )
+                                                    .on_hover_text("Favorite (pinned to top)");
                                                 }
                                                 ui.add(
                                                     egui::Label::new(name_job).truncate(),
@@ -4246,6 +4369,10 @@ impl FileManagerApp {
                                         let tab = &mut self.tabs[self.active_tab];
                                         tab.selected.clear();
                                         tab.selected.insert(new_path.clone());
+                                        if self.favorites.remove(&orig) {
+                                            self.favorites.insert(new_path.clone());
+                                            self.save_session();
+                                        }
                                         let msg = format!("Renamed to '{input}'");
                                         self.undo_stack.push(UndoEntry {
                                             label: msg.clone(),
@@ -4411,6 +4538,7 @@ impl FileManagerApp {
                                 &[
                                     ("Ctrl+T", "New tab"),
                                     ("Ctrl+W", "Close active tab (unpinned)"),
+                                    ("Hold Ctrl+W (3s, pinned tab)", "Close all unpinned tabs"),
                                     ("Ctrl+Shift+T", "Reopen closed tab"),
                                     ("Alt+S / Ctrl+Tab", "Next tab"),
                                     ("Alt+W / Ctrl+Shift+Tab", "Previous tab"),
@@ -4773,8 +4901,9 @@ impl eframe::App for FileManagerApp {
                 completed_search = Some(msg);
             }
         }
-        if let Some((gen_id, tab_idx, entries)) = completed_search {
+        if let Some((gen_id, tab_idx, mut entries)) = completed_search {
             if gen_id == self.search_gen && tab_idx < self.tabs.len() {
+                fs_ops::sort_entries_by_favorites(&mut entries, &self.favorites);
                 let count = entries.len();
                 self.tabs[tab_idx].entries = std::sync::Arc::new(entries);
                 self.search_in_flight = false;
@@ -5313,6 +5442,8 @@ mod tests {
         sorts.insert(dir_a.clone(), (SortBy::Modified, SortOrder::Desc));
         let mut views = HashMap::new();
         views.insert(dir_a.clone(), ActiveViewMode::Thumbnails);
+        let mut favs = HashSet::new();
+        favs.insert(dir_b.clone());
         save_session_to(
             &session_path,
             &tabs,
@@ -5324,9 +5455,11 @@ mod tests {
             &win,
             &sorts,
             &views,
+            &favs,
         );
 
         let loaded = load_session_from(&session_path).unwrap();
+        assert!(loaded.favorites.contains(&dir_b));
         assert_eq!(loaded.active_tab, 1);
         assert_eq!(loaded.tabs_width, 210.0);
         assert_eq!(loaded.pinned_height, 88.0);
