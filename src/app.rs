@@ -4404,7 +4404,8 @@ impl FileManagerApp {
                     .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                     .show(ctx, |ui| {
-                        ui.set_min_width(420.0);
+                        ui.set_min_width(440.0);
+                        ui.style_mut().spacing.scroll.floating = false;
                         let sections: &[(&str, &[(&str, &str)])] = &[
                             (
                                 "Tabs",
@@ -4462,6 +4463,7 @@ impl FileManagerApp {
 
                         egui::ScrollArea::vertical()
                             .max_height(420.0)
+                            .auto_shrink([false, true])
                             .animated(false)
                             .show(ui, |ui| {
                                 for (idx, (title, items)) in sections.iter().enumerate() {
