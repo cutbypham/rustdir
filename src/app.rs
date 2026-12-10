@@ -4405,7 +4405,6 @@ impl FileManagerApp {
                     .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                     .show(ctx, |ui| {
                         ui.set_min_width(440.0);
-                        ui.style_mut().spacing.scroll.floating = false;
                         let sections: &[(&str, &[(&str, &str)])] = &[
                             (
                                 "Tabs",
@@ -4466,37 +4465,44 @@ impl FileManagerApp {
                             .auto_shrink([false, true])
                             .animated(false)
                             .show(ui, |ui| {
-                                for (idx, (title, items)) in sections.iter().enumerate() {
-                                    if idx > 0 {
-                                        ui.add_space(6.0);
-                                    }
-                                    ui.label(
-                                        egui::RichText::new(*title)
-                                            .size(12.5)
-                                            .strong()
-                                            .color(ACCENT_BLUE),
-                                    );
-                                    ui.add_space(2.0);
-                                    egui::Grid::new(("shortcuts_grid", *title))
-                                        .num_columns(2)
-                                        .spacing([18.0, 3.0])
-                                        .show(ui, |ui| {
-                                            for (keys, desc) in *items {
-                                                ui.label(
-                                                    egui::RichText::new(*keys)
-                                                        .size(11.5)
-                                                        .strong()
-                                                        .color(TEXT_PRIMARY),
-                                                );
-                                                ui.label(
-                                                    egui::RichText::new(*desc)
-                                                        .size(11.5)
-                                                        .color(TEXT_SECONDARY),
-                                                );
-                                                ui.end_row();
+                                egui::Frame::NONE
+                                    .inner_margin(egui::Margin {
+                                        right: 12,
+                                        ..Default::default()
+                                    })
+                                    .show(ui, |ui| {
+                                        for (idx, (title, items)) in sections.iter().enumerate() {
+                                            if idx > 0 {
+                                                ui.add_space(6.0);
                                             }
-                                        });
-                                }
+                                            ui.label(
+                                                egui::RichText::new(*title)
+                                                    .size(12.5)
+                                                    .strong()
+                                                    .color(ACCENT_BLUE),
+                                            );
+                                            ui.add_space(2.0);
+                                            egui::Grid::new(("shortcuts_grid", *title))
+                                                .num_columns(2)
+                                                .spacing([18.0, 3.0])
+                                                .show(ui, |ui| {
+                                                    for (keys, desc) in *items {
+                                                        ui.label(
+                                                            egui::RichText::new(*keys)
+                                                                .size(11.5)
+                                                                .strong()
+                                                                .color(TEXT_PRIMARY),
+                                                        );
+                                                        ui.label(
+                                                            egui::RichText::new(*desc)
+                                                                .size(11.5)
+                                                                .color(TEXT_SECONDARY),
+                                                        );
+                                                        ui.end_row();
+                                                    }
+                                                });
+                                        }
+                                    });
                             });
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
