@@ -646,7 +646,6 @@ pub struct FileManagerApp {
     path_views: HashMap<PathBuf, ActiveViewMode>,
 
     drag_payload: Option<Vec<PathBuf>>,
-    drag_is_menu: bool,
     drop_menu: Option<DropMenuState>,
     marquee_start: Option<egui::Pos2>,
     marquee_button: Option<egui::PointerButton>,
@@ -843,7 +842,6 @@ impl FileManagerApp {
             path_sorts: session.path_sorts,
             path_views: session.path_views,
             drag_payload: None,
-            drag_is_menu: false,
             drop_menu: None,
             marquee_start: None,
             marquee_button: None,
@@ -2889,10 +2887,6 @@ impl FileManagerApp {
 
                                 if resp.drag_started_by(egui::PointerButton::Primary) {
                                     self.drag_payload = Some(vec![item.path.clone()]);
-                                    self.drag_is_menu = false;
-                                } else if resp.drag_started_by(egui::PointerButton::Secondary) {
-                                    self.drag_payload = Some(vec![item.path.clone()]);
-                                    self.drag_is_menu = true;
                                 }
 
                                 let is_drop_hover = item.is_dir
@@ -3703,11 +3697,8 @@ impl FileManagerApp {
 
                                         row_rects.push((entry.path.clone(), tile_rect));
 
-                                        let drag_primary = tile_resp
-                                            .drag_started_by(egui::PointerButton::Primary);
-                                        let drag_secondary = tile_resp
-                                            .drag_started_by(egui::PointerButton::Secondary);
-                                        if (drag_primary || drag_secondary)
+                                        if tile_resp
+                                            .drag_started_by(egui::PointerButton::Primary)
                                             && self.marquee_start.is_none()
                                         {
                                             any_row_interacted = true;
@@ -3726,7 +3717,6 @@ impl FileManagerApp {
                                                 vec![entry.path.clone()]
                                             };
                                             self.drag_payload = Some(paths);
-                                            self.drag_is_menu = drag_secondary;
                                         }
 
                                         if entry.is_dir
@@ -3940,9 +3930,7 @@ impl FileManagerApp {
                             );
                             row_rects.push((entry.path.clone(), frame_inner.response.rect));
 
-                            let drag_primary = row_resp.drag_started_by(egui::PointerButton::Primary);
-                            let drag_secondary = row_resp.drag_started_by(egui::PointerButton::Secondary);
-                            if (drag_primary || drag_secondary)
+                            if row_resp.drag_started_by(egui::PointerButton::Primary)
                                 && self.marquee_start.is_none()
                             {
                                 any_row_interacted = true;
@@ -3958,7 +3946,6 @@ impl FileManagerApp {
                                     vec![entry.path.clone()]
                                 };
                                 self.drag_payload = Some(paths);
-                                self.drag_is_menu = drag_secondary;
                             }
 
                             if entry.is_dir
@@ -4096,7 +4083,7 @@ impl FileManagerApp {
         if self.drag_payload.is_some()
             && !details_subfolder_hit
             && ui.rect_contains_pointer(details_full_rect)
-            && (self.drag_is_menu
+            && (ui.input(|i| i.modifiers.alt)
                 || !self
                     .drag_payload
                     .as_ref()
@@ -4935,10 +4922,11 @@ impl eframe::App for FileManagerApp {
 
         // Internal drag-and-drop badge and drop completion
         if let Some(payload) = &self.drag_payload {
-            let is_copy = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
+            let (is_copy, is_menu) =
+                ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.modifiers.alt));
             let hover_pos = ctx.input(|i| i.pointer.hover_pos());
             if let Some(pos) = hover_pos {
-                let (verb, badge_bg) = if self.drag_is_menu {
+                let (verb, badge_bg) = if is_menu {
                     ("Drop menu", egui::Color32::from_rgb(66, 69, 76))
                 } else if is_copy {
                     ("Copy", egui::Color32::from_rgb(30, 142, 62))
@@ -4965,11 +4953,9 @@ impl eframe::App for FileManagerApp {
             }
 
             if ctx.input(|i| i.pointer.any_released()) {
-                let was_menu = self.drag_is_menu;
-                self.drag_is_menu = false;
                 if let Some(dest) = drop_target {
                     let paths = self.drag_payload.take().unwrap_or_default();
-                    if was_menu {
+                    if is_menu {
                         let pos = hover_pos.unwrap_or_else(|| ctx.content_rect().center());
                         self.drop_menu = Some(DropMenuState {
                             sources: paths,
