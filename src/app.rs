@@ -68,6 +68,7 @@ enum ActiveModal {
         archive: PathBuf,
         pos: Option<egui::Pos2>,
     },
+    Shortcuts,
 }
 
 #[derive(Debug, Clone)]
@@ -4385,6 +4386,129 @@ impl FileManagerApp {
                     self.start_extract(ctx, archive.clone(), into_subfolder, None);
                 }
             }
+            ActiveModal::Shortcuts => {
+                let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+                if esc {
+                    keep_open = false;
+                }
+                let win_resp = egui::Window::new("Keyboard & Mouse Shortcuts")
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        ui.set_min_width(420.0);
+                        let sections: &[(&str, &[(&str, &str)])] = &[
+                            (
+                                "Tabs",
+                                &[
+                                    ("Ctrl+T", "New tab"),
+                                    ("Ctrl+W", "Close active tab (unpinned)"),
+                                    ("Ctrl+Shift+T", "Reopen closed tab"),
+                                    ("Alt+S / Ctrl+Tab", "Next tab"),
+                                    ("Alt+W / Ctrl+Shift+Tab", "Previous tab"),
+                                    ("Middle-click tab", "Close tab (including pinned)"),
+                                    ("Middle-click folder / drive", "Open in new tab"),
+                                ],
+                            ),
+                            (
+                                "Navigation",
+                                &[
+                                    ("Alt+Left / Alt+Right", "Back / Forward"),
+                                    ("Left / Backspace", "Go up to parent folder"),
+                                    ("Right / Enter", "Open selected folder or file"),
+                                    ("Up / Down", "Move selection"),
+                                    ("Ctrl+L", "Edit address bar path"),
+                                ],
+                            ),
+                            (
+                                "Files & Editing",
+                                &[
+                                    ("Ctrl+C / Ctrl+X / Ctrl+V", "Copy / Cut / Paste"),
+                                    ("Ctrl+A", "Select all"),
+                                    ("F2", "Rename"),
+                                    ("Ctrl+Shift+N", "New folder"),
+                                    ("Del", "Move to Recycle Bin"),
+                                    ("Ctrl+Z", "Undo last trash, move, rename, or extract"),
+                                ],
+                            ),
+                            (
+                                "Search & View",
+                                &[
+                                    ("Type anywhere", "Filter current folder"),
+                                    ("Ctrl+F", "Focus search box"),
+                                    ("Esc", "Clear filter / close popup"),
+                                    ("Ctrl+H", "Toggle hidden files"),
+                                    ("F5", "Refresh"),
+                                    ("Ctrl + / - / Scroll", "Zoom thumbnails"),
+                                ],
+                            ),
+                            (
+                                "Drag & Drop",
+                                &[
+                                    ("Left-drag", "Move (hold Ctrl to Copy)"),
+                                    ("Alt + Left-drag", "Drop menu (Shortcut / ZIP / Copy / Move)"),
+                                    ("Drag outside window", "Drop into external apps (e.g. DaVinci Resolve)"),
+                                ],
+                            ),
+                        ];
+
+                        egui::ScrollArea::vertical()
+                            .max_height(420.0)
+                            .animated(false)
+                            .show(ui, |ui| {
+                                for (idx, (title, items)) in sections.iter().enumerate() {
+                                    if idx > 0 {
+                                        ui.add_space(6.0);
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(*title)
+                                            .size(12.5)
+                                            .strong()
+                                            .color(ACCENT_BLUE),
+                                    );
+                                    ui.add_space(2.0);
+                                    egui::Grid::new(("shortcuts_grid", *title))
+                                        .num_columns(2)
+                                        .spacing([18.0, 3.0])
+                                        .show(ui, |ui| {
+                                            for (keys, desc) in *items {
+                                                ui.label(
+                                                    egui::RichText::new(*keys)
+                                                        .size(11.5)
+                                                        .strong()
+                                                        .color(TEXT_PRIMARY),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(*desc)
+                                                        .size(11.5)
+                                                        .color(TEXT_SECONDARY),
+                                                );
+                                                ui.end_row();
+                                            }
+                                        });
+                                }
+                            });
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Close (Esc)").clicked() {
+                                keep_open = false;
+                            }
+                        });
+                    });
+                if keep_open {
+                    if let Some(inner) = win_resp {
+                        let clicked_outside = ctx.input(|i| {
+                            (i.pointer.primary_pressed() || i.pointer.secondary_pressed())
+                                && i.pointer
+                                    .interact_pos()
+                                    .is_some_and(|p| !inner.response.rect.contains(p))
+                        });
+                        if clicked_outside {
+                            keep_open = false;
+                        }
+                    }
+                }
+            }
         }
 
         if keep_open {
@@ -4713,8 +4837,14 @@ impl eframe::App for FileManagerApp {
                     let sel_size: u64 = tab
                         .entries
                         .iter()
-                        .filter(|e| tab.selected.contains(&e.path) && !e.is_dir)
-                        .map(|e| e.size)
+                        .filter(|e| tab.selected.contains(&e.path))
+                        .map(|e| {
+                            if e.is_dir {
+                                self.folder_sizes.get(&e.path).copied().unwrap_or(0)
+                            } else {
+                                e.size
+                            }
+                        })
                         .sum();
                     ui.label(
                         egui::RichText::new(format!(
@@ -4792,6 +4922,18 @@ impl eframe::App for FileManagerApp {
                         .clicked()
                     {
                         actions.push(PendingAction::CheckForUpdates);
+                    }
+                    ui.separator();
+                    if ui
+                        .small_button(
+                            egui::RichText::new("Shortcuts")
+                                .size(11.0)
+                                .color(TEXT_SECONDARY),
+                        )
+                        .on_hover_text("Show keyboard & mouse shortcuts")
+                        .clicked()
+                    {
+                        self.modal = Some(ActiveModal::Shortcuts);
                     }
 
                     if self.show_undo_toast {
