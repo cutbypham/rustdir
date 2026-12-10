@@ -120,7 +120,8 @@ enum PendingAction {
     ShellVerb(PathBuf, &'static str),
     OpenInExplorer(PathBuf),
     OpenInTerminal(PathBuf),
-    CompressToZip(Vec<PathBuf>),
+    CompressToZip(Vec<PathBuf>, Option<PathBuf>),
+    CreateShortcuts(Vec<PathBuf>, PathBuf),
     ExtractArchive {
         archive: PathBuf,
         into_subfolder: bool,
@@ -592,10 +593,17 @@ fn extract_video_thumbnail(path: &Path) -> Option<image::DynamicImage> {
     image::load_from_memory(&bytes).ok()
 }
 
+struct DropMenuState {
+    sources: Vec<PathBuf>,
+    dest: PathBuf,
+    pos: egui::Pos2,
+}
+
 pub struct FileManagerApp {
     tabs: Vec<TabState>,
     active_tab: usize,
     next_tab_id: u64,
+    closed_tabs: Vec<(PathBuf, bool)>,
 
     drives: Vec<DriveInfo>,
     show_hidden: bool,
@@ -638,6 +646,8 @@ pub struct FileManagerApp {
     path_views: HashMap<PathBuf, ActiveViewMode>,
 
     drag_payload: Option<Vec<PathBuf>>,
+    drag_is_menu: bool,
+    drop_menu: Option<DropMenuState>,
     marquee_start: Option<egui::Pos2>,
     marquee_button: Option<egui::PointerButton>,
 
@@ -833,10 +843,13 @@ impl FileManagerApp {
             path_sorts: session.path_sorts,
             path_views: session.path_views,
             drag_payload: None,
+            drag_is_menu: false,
+            drop_menu: None,
             marquee_start: None,
             marquee_button: None,
             last_auto_check: std::time::Instant::now(),
             last_dir_mtime: None,
+            closed_tabs: Vec::new(),
             last_drives_mask: fs_ops::drives_bitmask(),
             archive_rx: None,
             transfer_rx: None,
@@ -924,9 +937,14 @@ impl FileManagerApp {
         self.save_session();
     }
 
-    fn close_tab(&mut self, idx: usize) {
-        if idx >= self.tabs.len() || self.tabs[idx].pinned {
+    fn close_tab(&mut self, idx: usize, allow_pinned: bool) {
+        if idx >= self.tabs.len() || (!allow_pinned && self.tabs[idx].pinned) {
             return;
+        }
+        self.closed_tabs
+            .push((self.tabs[idx].current_path.clone(), self.tabs[idx].pinned));
+        if self.closed_tabs.len() > 50 {
+            self.closed_tabs.remove(0);
         }
         if self.tabs.len() <= 1 {
             let id = self.tabs[0].id;
@@ -967,11 +985,26 @@ impl FileManagerApp {
         self.save_session();
     }
 
+    fn reopen_closed_tab(&mut self) {
+        if let Some((path, pinned)) = self.closed_tabs.pop() {
+            self.new_tab(path, pinned);
+        }
+    }
+
     fn close_other_tabs(&mut self, keep_idx: usize) {
         if keep_idx >= self.tabs.len() {
             return;
         }
         let keep_id = self.tabs[keep_idx].id;
+        for t in &self.tabs {
+            if !t.pinned && t.id != keep_id {
+                self.closed_tabs.push((t.current_path.clone(), t.pinned));
+            }
+        }
+        if self.closed_tabs.len() > 50 {
+            let excess = self.closed_tabs.len() - 50;
+            self.closed_tabs.drain(0..excess);
+        }
         self.tabs.retain(|t| t.pinned || t.id == keep_id);
         if let Some(pos) = self.tabs.iter().position(|t| t.id == keep_id) {
             self.active_tab = pos;
@@ -1593,7 +1626,7 @@ impl FileManagerApp {
             PendingAction::OpenInTerminal(p) => {
                 fs_ops::open_in_terminal(&p);
             }
-            PendingAction::CompressToZip(sources) => {
+            PendingAction::CompressToZip(sources, dest_dir) => {
                 let (tx, rx) = mpsc::channel();
                 let (ptx, prx) = mpsc::channel();
                 self.archive_rx = Some(rx);
@@ -1607,18 +1640,38 @@ impl FileManagerApp {
                 self.set_status("Zipping...", false);
                 let ctx_rep = ctx.clone();
                 std::thread::spawn(move || {
-                    let res = fs_ops::compress_to_zip_with_progress(&sources, Some(&ptx)).map(
-                        |zip_path| {
-                            let name = zip_path
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("archive.zip");
-                            ArchiveJobResult::Compressed(format!("Created '{name}'"))
-                        },
-                    );
+                    let res = fs_ops::compress_to_zip_with_progress(
+                        &sources,
+                        dest_dir.as_deref(),
+                        Some(&ptx),
+                    )
+                    .map(|zip_path| {
+                        let name = zip_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("archive.zip");
+                        ArchiveJobResult::Compressed(format!("Created '{name}'"))
+                    });
                     let _ = tx.send(res);
                     ctx_rep.request_repaint();
                 });
+            }
+            PendingAction::CreateShortcuts(sources, dest) => {
+                match fs_ops::create_shortcuts(&sources, &dest) {
+                    Ok(created) => {
+                        let count = created.len();
+                        self.reload_active_tab();
+                        self.set_status(
+                            if count == 1 {
+                                "Created shortcut".to_string()
+                            } else {
+                                format!("Created {count} shortcuts")
+                            },
+                            false,
+                        );
+                    }
+                    Err(e) => self.set_status(e, true),
+                }
             }
             PendingAction::ExtractArchive {
                 archive,
@@ -1664,6 +1717,7 @@ impl FileManagerApp {
         let typing_in_text = ctx.egui_wants_keyboard_input();
 
         let mut new_tab_dir = None;
+        let mut reopen_closed = false;
         let mut close_active = false;
         let mut cycle_tab = 0isize;
         let mut filter_modified = false;
@@ -1676,7 +1730,11 @@ impl FileManagerApp {
                 actions.push(PendingAction::Refresh);
             }
             if ctrl && i.key_pressed(egui::Key::T) {
-                new_tab_dir = Some(default_user_dir());
+                if i.modifiers.shift {
+                    reopen_closed = true;
+                } else {
+                    new_tab_dir = Some(default_user_dir());
+                }
             }
             if ctrl && i.key_pressed(egui::Key::W) {
                 close_active = true;
@@ -1891,8 +1949,11 @@ impl FileManagerApp {
         if let Some(dir) = new_tab_dir {
             self.new_tab(dir, false);
         }
+        if reopen_closed {
+            self.reopen_closed_tab();
+        }
         if close_active {
-            self.close_tab(self.active_tab);
+            self.close_tab(self.active_tab, false);
         }
         if cycle_tab != 0 && self.tabs.len() > 1 {
             let len = self.tabs.len() as isize;
@@ -2163,7 +2224,7 @@ impl FileManagerApp {
             if tab_resp.clicked() {
                 *switch_idx = Some(idx);
             }
-            if tab_resp.middle_clicked() && !tab.pinned {
+            if tab_resp.middle_clicked() {
                 *close_idx = Some(idx);
             }
             tab_resp.context_menu(|ui| {
@@ -2336,7 +2397,7 @@ impl FileManagerApp {
             self.toggle_pin_tab(idx);
         }
         if let Some(idx) = close_idx {
-            self.close_tab(idx);
+            self.close_tab(idx, true);
         }
         if let Some(idx) = close_others_idx {
             self.close_other_tabs(idx);
@@ -2828,6 +2889,10 @@ impl FileManagerApp {
 
                                 if resp.drag_started_by(egui::PointerButton::Primary) {
                                     self.drag_payload = Some(vec![item.path.clone()]);
+                                    self.drag_is_menu = false;
+                                } else if resp.drag_started_by(egui::PointerButton::Secondary) {
+                                    self.drag_payload = Some(vec![item.path.clone()]);
+                                    self.drag_is_menu = true;
                                 }
 
                                 let is_drop_hover = item.is_dir
@@ -2970,7 +3035,7 @@ impl FileManagerApp {
         }
         ui.separator();
         if ui.button("Compress to ZIP").clicked() {
-            actions.push(PendingAction::CompressToZip(targets.clone()));
+            actions.push(PendingAction::CompressToZip(targets.clone(), None));
             ui.close();
         }
         if !entry.is_dir && fs_ops::is_archive_file(&entry.path) {
@@ -3638,8 +3703,11 @@ impl FileManagerApp {
 
                                         row_rects.push((entry.path.clone(), tile_rect));
 
-                                        if tile_resp
-                                            .drag_started_by(egui::PointerButton::Primary)
+                                        let drag_primary = tile_resp
+                                            .drag_started_by(egui::PointerButton::Primary);
+                                        let drag_secondary = tile_resp
+                                            .drag_started_by(egui::PointerButton::Secondary);
+                                        if (drag_primary || drag_secondary)
                                             && self.marquee_start.is_none()
                                         {
                                             any_row_interacted = true;
@@ -3658,6 +3726,7 @@ impl FileManagerApp {
                                                 vec![entry.path.clone()]
                                             };
                                             self.drag_payload = Some(paths);
+                                            self.drag_is_menu = drag_secondary;
                                         }
 
                                         if entry.is_dir
@@ -3871,7 +3940,9 @@ impl FileManagerApp {
                             );
                             row_rects.push((entry.path.clone(), frame_inner.response.rect));
 
-                            if row_resp.drag_started_by(egui::PointerButton::Primary)
+                            let drag_primary = row_resp.drag_started_by(egui::PointerButton::Primary);
+                            let drag_secondary = row_resp.drag_started_by(egui::PointerButton::Secondary);
+                            if (drag_primary || drag_secondary)
                                 && self.marquee_start.is_none()
                             {
                                 any_row_interacted = true;
@@ -3887,6 +3958,7 @@ impl FileManagerApp {
                                     vec![entry.path.clone()]
                                 };
                                 self.drag_payload = Some(paths);
+                                self.drag_is_menu = drag_secondary;
                             }
 
                             if entry.is_dir
@@ -4024,10 +4096,11 @@ impl FileManagerApp {
         if self.drag_payload.is_some()
             && !details_subfolder_hit
             && ui.rect_contains_pointer(details_full_rect)
-            && !self
-                .drag_payload
-                .as_ref()
-                .is_some_and(|srcs| srcs.iter().any(|s| s.parent() == Some(cur_dir.as_path())))
+            && (self.drag_is_menu
+                || !self
+                    .drag_payload
+                    .as_ref()
+                    .is_some_and(|srcs| srcs.iter().any(|s| s.parent() == Some(cur_dir.as_path()))))
         {
             ui.painter().rect_stroke(
                 details_full_rect,
@@ -4529,7 +4602,7 @@ impl eframe::App for FileManagerApp {
         let mut drop_target: Option<PathBuf> = None;
         self.handle_shortcuts(&ctx, &mut actions);
 
-        let tabs_panel_resp = egui::Panel::left("vertical_tabs")
+        let tabs_panel_resp = egui::Panel::right("vertical_tabs")
             .resizable(true)
             .default_size(self.tabs_width)
             .min_size(100.0)
@@ -4863,14 +4936,16 @@ impl eframe::App for FileManagerApp {
         // Internal drag-and-drop badge and drop completion
         if let Some(payload) = &self.drag_payload {
             let is_copy = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
-            if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
-                let verb = if is_copy { "Copy" } else { "Move" };
-                let badge_bg = if is_copy {
-                    egui::Color32::from_rgb(30, 142, 62) // Green for Copy
+            let hover_pos = ctx.input(|i| i.pointer.hover_pos());
+            if let Some(pos) = hover_pos {
+                let (verb, badge_bg) = if self.drag_is_menu {
+                    ("Drop menu", egui::Color32::from_rgb(66, 69, 76))
+                } else if is_copy {
+                    ("Copy", egui::Color32::from_rgb(30, 142, 62))
                 } else {
-                    CHROME_BLUE_STRONG // Blue for Move
+                    ("Move", CHROME_BLUE_STRONG)
                 };
-                let text = format!("{verb} {} item(s)", payload.len());
+                let text = format!("{verb}: {} item(s)", payload.len());
                 let painter = ctx.layer_painter(egui::LayerId::new(
                     egui::Order::Tooltip,
                     ui.scope_id().with("drag_badge"),
@@ -4890,9 +4965,18 @@ impl eframe::App for FileManagerApp {
             }
 
             if ctx.input(|i| i.pointer.any_released()) {
+                let was_menu = self.drag_is_menu;
+                self.drag_is_menu = false;
                 if let Some(dest) = drop_target {
                     let paths = self.drag_payload.take().unwrap_or_default();
-                    if is_copy {
+                    if was_menu {
+                        let pos = hover_pos.unwrap_or_else(|| ctx.content_rect().center());
+                        self.drop_menu = Some(DropMenuState {
+                            sources: paths,
+                            dest,
+                            pos,
+                        });
+                    } else if is_copy {
                         actions.push(PendingAction::CopyTo(paths, dest));
                     } else {
                         actions.push(PendingAction::MoveTo(paths, dest));
@@ -4900,6 +4984,86 @@ impl eframe::App for FileManagerApp {
                 } else {
                     self.drag_payload = None;
                 }
+            }
+        }
+
+        if let Some(menu) = self.drop_menu.take() {
+            let mut keep_menu = true;
+            let same_dir = menu
+                .sources
+                .iter()
+                .any(|s| s.parent() == Some(menu.dest.as_path()));
+            let shortcut_label = if menu.sources.len() == 1 {
+                "Create shortcut here"
+            } else {
+                "Create shortcuts here"
+            };
+            let area_resp = egui::Area::new(ui.scope_id().with("drag_drop_menu"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(menu.pos)
+                .show(&ctx, |ui| {
+                    egui::Frame::menu(ui.style()).show(ui, |ui| {
+                        ui.set_min_width(180.0);
+                        let dest_name = menu
+                            .dest
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| menu.dest.to_str().unwrap_or("folder"));
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} item(s) → {dest_name}",
+                                menu.sources.len()
+                            ))
+                            .size(11.0)
+                            .color(TEXT_SECONDARY),
+                        );
+                        ui.separator();
+                        if !same_dir {
+                            if ui.button("Copy here").clicked() {
+                                actions.push(PendingAction::CopyTo(
+                                    menu.sources.clone(),
+                                    menu.dest.clone(),
+                                ));
+                                keep_menu = false;
+                            }
+                            if ui.button("Move here").clicked() {
+                                actions.push(PendingAction::MoveTo(
+                                    menu.sources.clone(),
+                                    menu.dest.clone(),
+                                ));
+                                keep_menu = false;
+                            }
+                            ui.separator();
+                        }
+                        if ui.button(shortcut_label).clicked() {
+                            actions.push(PendingAction::CreateShortcuts(
+                                menu.sources.clone(),
+                                menu.dest.clone(),
+                            ));
+                            keep_menu = false;
+                        }
+                        if ui.button("Compress to ZIP here").clicked() {
+                            actions.push(PendingAction::CompressToZip(
+                                menu.sources.clone(),
+                                Some(menu.dest.clone()),
+                            ));
+                            keep_menu = false;
+                        }
+                        ui.separator();
+                        if ui.button("Cancel").clicked() {
+                            keep_menu = false;
+                        }
+                    });
+                });
+
+            let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            let clicked_outside = ctx.input(|i| i.pointer.any_pressed())
+                && !area_resp.response.rect.contains(
+                    ctx.input(|i| i.pointer.interact_pos()).unwrap_or(menu.pos),
+                );
+            if keep_menu && !esc_pressed && !clicked_outside {
+                self.drop_menu = Some(menu);
             }
         }
 

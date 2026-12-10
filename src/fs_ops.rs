@@ -1129,11 +1129,12 @@ fn run_tar_with_progress(
 
 #[cfg(test)]
 pub fn compress_to_zip(sources: &[PathBuf]) -> Result<PathBuf, String> {
-    compress_to_zip_with_progress(sources, None)
+    compress_to_zip_with_progress(sources, None, None)
 }
 
 pub fn compress_to_zip_with_progress(
     sources: &[PathBuf],
+    dest_dir: Option<&Path>,
     progress_tx: Option<&std::sync::mpsc::Sender<TaskProgress>>,
 ) -> Result<PathBuf, String> {
     let first = sources
@@ -1174,7 +1175,8 @@ pub fn compress_to_zip_with_progress(
         });
     }
 
-    let dest_zip = unique_dest_path(parent, &format!("{stem}.zip"));
+    let out_dir = dest_dir.unwrap_or(parent);
+    let dest_zip = unique_dest_path(out_dir, &format!("{stem}.zip"));
     let mut cmd = std::process::Command::new("tar");
     cmd.arg("-a").arg("-c").arg("-v").arg("-f").arg(&dest_zip);
     for src in sources {
@@ -1188,6 +1190,70 @@ pub fn compress_to_zip_with_progress(
     }
     run_tar_with_progress(cmd, "Zipping", total, progress_tx, "Failed to compress to ZIP")?;
     Ok(dest_zip)
+}
+
+pub fn create_shortcuts(sources: &[PathBuf], dest_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    if sources.is_empty() {
+        return Err("No items selected".to_string());
+    }
+    let mut created = Vec::with_capacity(sources.len());
+    for src in sources {
+        let stem = if src.is_dir() {
+            src.file_name()
+        } else {
+            src.file_stem().or_else(|| src.file_name())
+        }
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Shortcut");
+        let lnk_path = unique_dest_path(dest_dir, &format!("{stem} - Shortcut.lnk"));
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let workdir = src
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let script = "\
+                $ws = New-Object -ComObject WScript.Shell; \
+                $s = $ws.CreateShortcut($env:RUSTDIR_LNK_PATH); \
+                $s.TargetPath = $env:RUSTDIR_LNK_TARGET; \
+                if ($env:RUSTDIR_LNK_WORKDIR) { $s.WorkingDirectory = $env:RUSTDIR_LNK_WORKDIR }; \
+                $s.Save()";
+            let output = std::process::Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-Command",
+                    script,
+                ])
+                .env("RUSTDIR_LNK_PATH", &lnk_path)
+                .env("RUSTDIR_LNK_TARGET", src)
+                .env("RUSTDIR_LNK_WORKDIR", &workdir)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("Failed to launch PowerShell: {e}"))?;
+            if !output.status.success() {
+                let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                return Err(if err.is_empty() {
+                    format!("Failed to create shortcut for '{}'", src.display())
+                } else {
+                    err
+                });
+            }
+            created.push(lnk_path);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = lnk_path;
+            return Err("Shortcuts (.lnk) are only supported on Windows".to_string());
+        }
+    }
+    Ok(created)
 }
 
 pub struct ExtractOutcome {
