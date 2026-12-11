@@ -4,6 +4,8 @@ Windows file manager in Rust. Miller columns + Chrome-style vertical tabs.
 
 It opens folders faster than you can regret opening `node_modules`.
 
+![RustDir demo](assets/demo.png)
+
 ## TL;DR
 
 - **Click once** to open files/folders (`Ctrl`/`Shift` click or **middle-drag** to select).
