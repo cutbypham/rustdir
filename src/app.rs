@@ -493,7 +493,7 @@ fn entry_icon(entry: &FileEntry) -> &'static str {
         "toml" | "json" | "yaml" | "yml" | "xml" | "ini" => "⚙",
         "md" | "txt" | "log" | "csv" => "📝",
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" => "🖼",
-        "mp3" | "wav" | "flac" | "ogg" => "🎵",
+        "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "opus" | "wma" => "🎵",
         "mp4" | "mkv" | "avi" | "mov" => "🎬",
         "zip" | "7z" | "rar" | "tar" | "gz" => "📦",
         "exe" | "msi" | "bat" | "ps1" => "⚡",
@@ -754,27 +754,43 @@ fn default_user_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(r"C:\"))
 }
 
+fn is_native_image_ext(ext: &str) -> bool {
+    matches!(ext, "png" | "jpg" | "jpeg")
+}
+
+fn is_ffmpeg_image_ext(ext: &str) -> bool {
+    matches!(ext, "webp" | "gif" | "bmp" | "tiff" | "tif" | "avif" | "heic")
+}
+
+fn is_audio_cover_ext(ext: &str) -> bool {
+    matches!(ext, "m4a" | "mp3" | "flac" | "ogg" | "opus" | "aac")
+}
+
 fn is_video_ext(ext: &str) -> bool {
     matches!(ext, "mp4" | "mov" | "mkv" | "avi" | "webm" | "m4v")
 }
 
-fn extract_video_thumbnail(path: &Path) -> Option<image::DynamicImage> {
+fn is_thumbnail_ext(ext: &str) -> bool {
+    is_native_image_ext(ext)
+        || is_ffmpeg_image_ext(ext)
+        || is_audio_cover_ext(ext)
+        || is_video_ext(ext)
+}
+
+fn run_ffmpeg_thumbnail(path: &Path, seek: Option<&str>) -> Option<image::DynamicImage> {
     static FFMPEG_MISSING: AtomicBool = AtomicBool::new(false);
     if FFMPEG_MISSING.load(Ordering::Relaxed) {
         return None;
     }
-    let run_ffmpeg = |seek: &str| -> Option<Vec<u8>> {
-        let mut cmd = std::process::Command::new("ffmpeg");
-        cmd.args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-ss",
-            seek,
-            "-i",
-        ])
+    let mut cmd = std::process::Command::new("ffmpeg");
+    cmd.args(["-hide_banner", "-loglevel", "error"]);
+    if let Some(s) = seek {
+        cmd.args(["-ss", s]);
+    }
+    cmd.arg("-i")
         .arg(path)
         .args([
+            "-an",
             "-vframes",
             "1",
             "-vf",
@@ -785,30 +801,35 @@ fn extract_video_thumbnail(path: &Path) -> Option<image::DynamicImage> {
             "png",
             "-",
         ]);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        let out = match cmd.output() {
-            Ok(o) => o,
-            Err(e) => {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    FFMPEG_MISSING.store(true, Ordering::Relaxed);
-                }
-                return None;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = match cmd.output() {
+        Ok(o) => o,
+        Err(e) => {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                FFMPEG_MISSING.store(true, Ordering::Relaxed);
             }
-        };
-        if out.status.success() && !out.stdout.is_empty() {
-            Some(out.stdout)
-        } else {
-            None
+            return None;
         }
     };
+    if out.status.success() && !out.stdout.is_empty() {
+        image::load_from_memory(&out.stdout).ok()
+    } else {
+        None
+    }
+}
 
-    let bytes = run_ffmpeg("00:00:01").or_else(|| run_ffmpeg("00:00:00"))?;
-    image::load_from_memory(&bytes).ok()
+fn extract_video_thumbnail(path: &Path) -> Option<image::DynamicImage> {
+    run_ffmpeg_thumbnail(path, Some("00:00:01"))
+        .or_else(|| run_ffmpeg_thumbnail(path, Some("00:00:00")))
+}
+
+fn extract_still_thumbnail(path: &Path) -> Option<image::DynamicImage> {
+    run_ffmpeg_thumbnail(path, None)
 }
 
 struct WorkStack<T> {
@@ -1057,6 +1078,8 @@ impl FileManagerApp {
                             .to_lowercase();
                         let loaded = if is_video_ext(&ext) {
                             extract_video_thumbnail(&path)
+                        } else if is_ffmpeg_image_ext(&ext) || is_audio_cover_ext(&ext) {
+                            extract_still_thumbnail(&path)
                         } else {
                             let too_big = std::fs::metadata(&path)
                                 .is_ok_and(|m| m.len() > 30 * 1024 * 1024);
@@ -4205,11 +4228,8 @@ impl FileManagerApp {
                                             egui::Stroke::new(1.0, pal.outline_subtle)
                                         };
 
-                                        let is_thumb_media = !entry.is_dir
-                                            && (matches!(
-                                                entry.extension.as_str(),
-                                                "png" | "jpg" | "jpeg"
-                                            ) || is_video_ext(&entry.extension));
+                                        let is_thumb_media =
+                                            !entry.is_dir && is_thumbnail_ext(&entry.extension);
                                         if is_thumb_media
                                             && !self.thumb_cache.contains_key(&entry.path)
                                             && self.thumb_requested.insert(entry.path.clone())
@@ -6150,5 +6170,16 @@ mod tests {
         let ids: Vec<u64> = tabs.iter().map(|t| t.id).collect();
         assert_eq!(ids, vec![2, 1, 4, 3, 5]);
         assert_eq!(active, 3);
+    }
+
+    #[test]
+    fn test_thumbnail_formats_and_audio_icons() {
+        assert!(is_thumbnail_ext("webp"));
+        assert!(is_thumbnail_ext("m4a"));
+        assert!(is_thumbnail_ext("mp3"));
+        assert!(is_thumbnail_ext("png"));
+        assert!(is_thumbnail_ext("mp4"));
+        assert!(!is_thumbnail_ext("txt"));
+        assert!(!is_thumbnail_ext("wav"));
     }
 }
