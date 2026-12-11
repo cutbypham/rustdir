@@ -923,6 +923,7 @@ pub struct FileManagerApp {
     favorites: HashSet<PathBuf>,
 
     drag_payload: Option<Vec<PathBuf>>,
+    dragging_tab_id: Option<u64>,
     drop_menu: Option<DropMenuState>,
     marquee_start: Option<egui::Pos2>,
     marquee_button: Option<egui::PointerButton>,
@@ -1126,6 +1127,7 @@ impl FileManagerApp {
             path_views: session.path_views,
             favorites: session.favorites,
             drag_payload: None,
+            dragging_tab_id: None,
             drop_menu: None,
             marquee_start: None,
             marquee_button: None,
@@ -1312,6 +1314,23 @@ impl FileManagerApp {
             self.editing_path = false;
             self.path_input = self.tab().current_path.to_string_lossy().to_string();
             self.reload_active_tab();
+            self.save_session();
+        }
+    }
+
+    fn move_tab_to_slot(&mut self, from_idx: usize, insert_before_idx: usize) {
+        if reorder_tabs_to_slot(
+            &mut self.tabs,
+            &mut self.active_tab,
+            from_idx,
+            insert_before_idx,
+        ) {
+            self.save_session();
+        }
+    }
+
+    fn move_tab_by_offset(&mut self, idx: usize, delta: isize) {
+        if move_tab_in_section(&mut self.tabs, &mut self.active_tab, idx, delta) {
             self.save_session();
         }
     }
@@ -2090,6 +2109,7 @@ impl FileManagerApp {
         let mut close_active = false;
         let mut holding_ctrl_w = false;
         let mut cycle_tab = 0isize;
+        let mut move_tab_delta = 0isize;
         let mut filter_modified = false;
         let mut thumb_zoom_delta = 0.0f32;
 
@@ -2118,6 +2138,12 @@ impl FileManagerApp {
             }
             if ctrl && i.key_pressed(egui::Key::Tab) {
                 cycle_tab = if i.modifiers.shift { -1 } else { 1 };
+            }
+            if ctrl && i.modifiers.shift && i.key_pressed(egui::Key::PageUp) {
+                move_tab_delta = -1;
+            }
+            if ctrl && i.modifiers.shift && i.key_pressed(egui::Key::PageDown) {
+                move_tab_delta = 1;
             }
             if ctrl && i.key_pressed(egui::Key::F) {
                 self.focus_filter = true;
@@ -2374,6 +2400,9 @@ impl FileManagerApp {
             let next = ((self.active_tab as isize + cycle_tab).rem_euclid(len)) as usize;
             self.switch_to_tab(next);
         }
+        if move_tab_delta != 0 {
+            self.move_tab_by_offset(self.active_tab, move_tab_delta);
+        }
     }
 
     fn show_drives_card(
@@ -2508,6 +2537,12 @@ impl FileManagerApp {
         let mut close_idx: Option<usize> = None;
         let mut pin_idx: Option<usize> = None;
         let mut close_others_idx: Option<usize> = None;
+        let mut move_tab_offset: Option<(usize, isize)> = None;
+        let mut reorder_tab: Option<(usize, usize)> = None;
+
+        if self.drag_payload.is_some() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.dragging_tab_id = None;
+        }
 
         let total_tabs = self.tabs.len();
         let pinned_indices: Vec<usize> = self
@@ -2517,24 +2552,39 @@ impl FileManagerApp {
             .filter(|(_, t)| t.pinned)
             .map(|(i, _)| i)
             .collect();
-        let has_any_pinned = self.tabs.iter().any(|t| t.pinned);
+        let unpinned_indices: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| !t.pinned)
+            .map(|(i, _)| i)
+            .collect();
+        let has_any_pinned = !pinned_indices.is_empty();
 
         let pal = self.palette();
         let drag_payload_ref = &self.drag_payload;
+        let mut dragging_tab_id = self.dragging_tab_id;
+        let active_tab = self.active_tab;
         let draw_tab = |ui: &mut egui::Ui,
                         idx: usize,
+                        section_pos: usize,
+                        section_len: usize,
                         tab: &TabState,
                         switch_idx: &mut Option<usize>,
                         close_idx: &mut Option<usize>,
                         pin_idx: &mut Option<usize>,
                         close_others_idx: &mut Option<usize>,
-                        drop_target: &mut Option<PathBuf>| {
-            let is_active = idx == self.active_tab;
+                        move_tab_offset: &mut Option<(usize, isize)>,
+                        dragging_tab_id: &mut Option<u64>,
+                        drop_target: &mut Option<PathBuf>|
+         -> egui::Rect {
+            let is_active = idx == active_tab;
+            let is_dragging = *dragging_tab_id == Some(tab.id);
             let title = tab.title();
             let tab_id = ui.scope_id().with(("vtab", tab.id));
             let is_hovered = ui.ctx().read_response(tab_id).is_some_and(|r| r.hovered());
 
-            let bg = if is_active {
+            let bg = if is_dragging || is_active {
                 pal.bg_hover
             } else if is_hovered {
                 pal.bg_tab_hover
@@ -2542,7 +2592,9 @@ impl FileManagerApp {
                 egui::Color32::TRANSPARENT
             };
 
-            let stroke = if tab.pinned {
+            let stroke = if is_dragging {
+                egui::Stroke::new(1.5, pal.accent_blue)
+            } else if tab.pinned {
                 egui::Stroke::new(
                     1.0,
                     if is_active {
@@ -2638,7 +2690,15 @@ impl FileManagerApp {
                 })
                 .response;
 
-            let tab_resp = ui.interact(frame_resp.rect, tab_id, egui::Sense::click());
+            let tab_resp = ui.interact(frame_resp.rect, tab_id, egui::Sense::click_and_drag());
+            if drag_payload_ref.is_none()
+                && tab_resp.drag_started_by(egui::PointerButton::Primary)
+            {
+                *dragging_tab_id = Some(tab.id);
+            }
+            if is_dragging {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            }
             if tab_resp.clicked() {
                 *switch_idx = Some(idx);
             }
@@ -2650,6 +2710,17 @@ impl FileManagerApp {
                 if ui.button(pin_label).clicked() {
                     *pin_idx = Some(idx);
                     ui.close();
+                }
+                if section_len > 1 {
+                    ui.separator();
+                    if section_pos > 0 && ui.button("Move Tab Up").clicked() {
+                        *move_tab_offset = Some((idx, -1));
+                        ui.close();
+                    }
+                    if section_pos + 1 < section_len && ui.button("Move Tab Down").clicked() {
+                        *move_tab_offset = Some((idx, 1));
+                        ui.close();
+                    }
                 }
                 ui.separator();
                 if !tab.pinned && ui.button("Close Tab").clicked() {
@@ -2676,6 +2747,58 @@ impl FileManagerApp {
                 );
                 *drop_target = Some(tab.current_path.clone());
             }
+            frame_resp.rect
+        };
+
+        let handle_section_drag = |ui: &egui::Ui,
+                                   rects: &[(usize, egui::Rect)],
+                                   tabs: &[TabState],
+                                   dragging_tab_id: &mut Option<u64>,
+                                   reorder_tab: &mut Option<(usize, usize)>| {
+            let Some(drag_id) = *dragging_tab_id else {
+                return;
+            };
+            let Some(group_pos) = rects.iter().position(|(idx, _)| tabs[*idx].id == drag_id)
+            else {
+                return;
+            };
+            let from_idx = rects[group_pos].0;
+            let pointer_y = ui
+                .ctx()
+                .pointer_interact_pos()
+                .or_else(|| ui.ctx().pointer_latest_pos())
+                .map(|p| p.y);
+            if let Some(py) = pointer_y {
+                let (slot, line_y) = compute_tab_drop_slot(rects, py);
+                let is_noop = slot == group_pos || slot == group_pos + 1;
+                if !is_noop {
+                    let clip = ui.clip_rect();
+                    let clamped_y = line_y.clamp(clip.top() + 2.5, clip.bottom() - 2.5);
+                    let x_min = rects[0].1.left() + 4.0;
+                    let x_max = rects[0].1.right() - 4.0;
+                    ui.painter().line_segment(
+                        [egui::pos2(x_min, clamped_y), egui::pos2(x_max, clamped_y)],
+                        egui::Stroke::new(2.0, pal.accent_blue),
+                    );
+                    ui.painter()
+                        .circle_filled(egui::pos2(x_min, clamped_y), 2.5, pal.accent_blue);
+                    ui.painter()
+                        .circle_filled(egui::pos2(x_max, clamped_y), 2.5, pal.accent_blue);
+                }
+                if !ui.input(|i| i.pointer.primary_down()) {
+                    if !is_noop {
+                        let insert_before = if slot < rects.len() {
+                            rects[slot].0
+                        } else {
+                            rects.last().map(|(i, _)| i + 1).unwrap_or(tabs.len())
+                        };
+                        *reorder_tab = Some((from_idx, insert_before));
+                    }
+                    *dragging_tab_id = None;
+                }
+            } else if !ui.input(|i| i.pointer.primary_down()) {
+                *dragging_tab_id = None;
+            }
         };
 
         if has_any_pinned {
@@ -2691,19 +2814,34 @@ impl FileManagerApp {
                         .id_salt("pinned_tabs_scroll")
                         .animated(false)
                         .show(ui, |ui| {
-                            for p_idx in pinned_indices {
-                                draw_tab(
+                            ui.add_space(2.0);
+                            let mut pinned_rects = Vec::with_capacity(pinned_indices.len());
+                            let pinned_len = pinned_indices.len();
+                            for (pos, &p_idx) in pinned_indices.iter().enumerate() {
+                                let rect = draw_tab(
                                     ui,
                                     p_idx,
+                                    pos,
+                                    pinned_len,
                                     &self.tabs[p_idx],
                                     &mut switch_idx,
                                     &mut close_idx,
                                     &mut pin_idx,
                                     &mut close_others_idx,
+                                    &mut move_tab_offset,
+                                    &mut dragging_tab_id,
                                     drop_target,
                                 );
+                                pinned_rects.push((p_idx, rect));
                                 ui.add_space(2.0);
                             }
+                            handle_section_drag(
+                                ui,
+                                &pinned_rects,
+                                &self.tabs,
+                                &mut dragging_tab_id,
+                                &mut reorder_tab,
+                            );
                         });
                 },
             );
@@ -2744,22 +2882,34 @@ impl FileManagerApp {
             .id_salt("vertical_tabs_scroll")
             .animated(false)
             .show(ui, |ui| {
-                for (idx, tab) in self.tabs.iter().enumerate() {
-                    if tab.pinned {
-                        continue;
-                    }
-                    draw_tab(
+                ui.add_space(2.0);
+                let mut unpinned_rects = Vec::with_capacity(unpinned_indices.len());
+                let unpinned_len = unpinned_indices.len();
+                for (pos, &idx) in unpinned_indices.iter().enumerate() {
+                    let rect = draw_tab(
                         ui,
                         idx,
-                        tab,
+                        pos,
+                        unpinned_len,
+                        &self.tabs[idx],
                         &mut switch_idx,
                         &mut close_idx,
                         &mut pin_idx,
                         &mut close_others_idx,
+                        &mut move_tab_offset,
+                        &mut dragging_tab_id,
                         drop_target,
                     );
-                    ui.add_space(1.0);
+                    unpinned_rects.push((idx, rect));
+                    ui.add_space(2.0);
                 }
+                handle_section_drag(
+                    ui,
+                    &unpinned_rects,
+                    &self.tabs,
+                    &mut dragging_tab_id,
+                    &mut reorder_tab,
+                );
 
                 ui.add_space(3.0);
                 let btn_w = ui.available_width();
@@ -2804,10 +2954,18 @@ impl FileManagerApp {
                 }
             });
 
+        self.dragging_tab_id = dragging_tab_id;
+
         if open_new_tab {
             self.new_tab(default_user_dir(), false);
         }
 
+        if let Some((from_idx, insert_before)) = reorder_tab {
+            self.move_tab_to_slot(from_idx, insert_before);
+        }
+        if let Some((idx, delta)) = move_tab_offset {
+            self.move_tab_by_offset(idx, delta);
+        }
         if let Some(idx) = switch_idx {
             self.switch_to_tab(idx);
         }
@@ -5802,6 +5960,86 @@ impl eframe::App for FileManagerApp {
     }
 }
 
+fn reorder_tabs_to_slot(
+    tabs: &mut Vec<TabState>,
+    active_tab: &mut usize,
+    from_idx: usize,
+    insert_before_idx: usize,
+) -> bool {
+    if from_idx >= tabs.len()
+        || insert_before_idx > tabs.len()
+        || insert_before_idx == from_idx
+        || insert_before_idx == from_idx + 1
+    {
+        return false;
+    }
+    let active_id = tabs.get(*active_tab).map(|t| t.id);
+    let tab = tabs.remove(from_idx);
+    let target_idx = if insert_before_idx > from_idx {
+        insert_before_idx - 1
+    } else {
+        insert_before_idx
+    }
+    .min(tabs.len());
+    tabs.insert(target_idx, tab);
+    if let Some(id) = active_id {
+        if let Some(new_active) = tabs.iter().position(|t| t.id == id) {
+            *active_tab = new_active;
+        }
+    }
+    true
+}
+
+fn move_tab_in_section(
+    tabs: &mut [TabState],
+    active_tab: &mut usize,
+    idx: usize,
+    delta: isize,
+) -> bool {
+    if idx >= tabs.len() || delta == 0 {
+        return false;
+    }
+    let is_pinned = tabs[idx].pinned;
+    let group: Vec<usize> = tabs
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.pinned == is_pinned)
+        .map(|(i, _)| i)
+        .collect();
+    let Some(pos) = group.iter().position(|&i| i == idx) else {
+        return false;
+    };
+    let target_pos = if delta < 0 {
+        if pos == 0 {
+            return false;
+        }
+        pos - 1
+    } else {
+        if pos + 1 >= group.len() {
+            return false;
+        }
+        pos + 1
+    };
+    let active_id = tabs.get(*active_tab).map(|t| t.id);
+    tabs.swap(group[pos], group[target_pos]);
+    if let Some(id) = active_id {
+        if let Some(new_active) = tabs.iter().position(|t| t.id == id) {
+            *active_tab = new_active;
+        }
+    }
+    true
+}
+
+fn compute_tab_drop_slot(rects: &[(usize, egui::Rect)], pointer_y: f32) -> (usize, f32) {
+    for (slot, (_, rect)) in rects.iter().enumerate() {
+        if pointer_y < rect.center().y {
+            return (slot, rect.top() - 1.0);
+        }
+    }
+    let bottom = rects.last().map(|(_, r)| r.bottom() + 1.0).unwrap_or(0.0);
+    (rects.len(), bottom)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5870,5 +6108,47 @@ mod tests {
         assert_eq!(loaded.tabs[1].current_path, dir_b);
 
         let _ = std::fs::remove_file(&session_path);
+    }
+
+    #[test]
+    fn test_reorder_tabs_and_move_in_section() {
+        let p = std::env::temp_dir();
+        let mut tabs = vec![
+            TabState::new(1, p.join("p1"), true),
+            TabState::new(2, p.join("p2"), true),
+            TabState::new(3, p.join("u1"), false),
+            TabState::new(4, p.join("u2"), false),
+            TabState::new(5, p.join("u3"), false),
+        ];
+        let mut active = 2; // tab id 3 (u1)
+
+        // Move u1 (idx 2) to end (insert_before 5)
+        assert!(reorder_tabs_to_slot(&mut tabs, &mut active, 2, 5));
+        let ids: Vec<u64> = tabs.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![1, 2, 4, 5, 3]);
+        assert_eq!(active, 4); // active follows tab id 3
+
+        // No-op when inserting at own slot or next slot
+        assert!(!reorder_tabs_to_slot(&mut tabs, &mut active, 4, 4));
+        assert!(!reorder_tabs_to_slot(&mut tabs, &mut active, 4, 5));
+
+        // Move tab id 3 (idx 4) before tab id 4 (idx 2)
+        assert!(reorder_tabs_to_slot(&mut tabs, &mut active, 4, 2));
+        let ids: Vec<u64> = tabs.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![1, 2, 3, 4, 5]);
+        assert_eq!(active, 2);
+
+        // Move within unpinned section only (cannot cross into pinned)
+        assert!(!move_tab_in_section(&mut tabs, &mut active, 2, -1));
+        assert!(move_tab_in_section(&mut tabs, &mut active, 2, 1));
+        let ids: Vec<u64> = tabs.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![1, 2, 4, 3, 5]);
+        assert_eq!(active, 3);
+
+        // Move pinned tab p1 down
+        assert!(move_tab_in_section(&mut tabs, &mut active, 0, 1));
+        let ids: Vec<u64> = tabs.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![2, 1, 4, 3, 5]);
+        assert_eq!(active, 3);
     }
 }
