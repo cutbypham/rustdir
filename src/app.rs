@@ -2133,6 +2133,7 @@ impl FileManagerApp {
         let mut holding_ctrl_w = false;
         let mut cycle_tab = 0isize;
         let mut move_tab_delta = 0isize;
+        let mut goto_tab_num: Option<usize> = None;
         let mut filter_modified = false;
         let mut thumb_zoom_delta = 0.0f32;
 
@@ -2167,6 +2168,25 @@ impl FileManagerApp {
             }
             if ctrl && i.modifiers.shift && i.key_pressed(egui::Key::PageDown) {
                 move_tab_delta = 1;
+            }
+            if ctrl && !i.modifiers.alt && !i.modifiers.shift {
+                const NUM_KEYS: [egui::Key; 9] = [
+                    egui::Key::Num1,
+                    egui::Key::Num2,
+                    egui::Key::Num3,
+                    egui::Key::Num4,
+                    egui::Key::Num5,
+                    egui::Key::Num6,
+                    egui::Key::Num7,
+                    egui::Key::Num8,
+                    egui::Key::Num9,
+                ];
+                for (idx, &key) in NUM_KEYS.iter().enumerate() {
+                    if i.key_pressed(key) {
+                        goto_tab_num = Some(idx + 1);
+                        break;
+                    }
+                }
             }
             if ctrl && i.key_pressed(egui::Key::F) {
                 self.focus_filter = true;
@@ -2425,6 +2445,11 @@ impl FileManagerApp {
         }
         if move_tab_delta != 0 {
             self.move_tab_by_offset(self.active_tab, move_tab_delta);
+        }
+        if let Some(num) = goto_tab_num {
+            if let Some(target_idx) = chrome_tab_target_index(&self.tabs, num) {
+                self.switch_to_tab(target_idx);
+            }
         }
     }
 
@@ -6060,6 +6085,29 @@ fn compute_tab_drop_slot(rects: &[(usize, egui::Rect)], pointer_y: f32) -> (usiz
     (rects.len(), bottom)
 }
 
+fn chrome_tab_target_index(tabs: &[TabState], num_1_to_9: usize) -> Option<usize> {
+    if tabs.is_empty() || !(1..=9).contains(&num_1_to_9) {
+        return None;
+    }
+    let visual_order: Vec<usize> = tabs
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.pinned)
+        .map(|(i, _)| i)
+        .chain(
+            tabs.iter()
+                .enumerate()
+                .filter(|(_, t)| !t.pinned)
+                .map(|(i, _)| i),
+        )
+        .collect();
+    if num_1_to_9 == 9 {
+        visual_order.last().copied()
+    } else {
+        visual_order.get(num_1_to_9 - 1).copied()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6181,5 +6229,22 @@ mod tests {
         assert!(is_thumbnail_ext("mp4"));
         assert!(!is_thumbnail_ext("txt"));
         assert!(!is_thumbnail_ext("wav"));
+    }
+
+    #[test]
+    fn test_chrome_tab_target_index() {
+        let p = std::env::temp_dir();
+        let tabs = vec![
+            TabState::new(1, p.join("u1"), false),
+            TabState::new(2, p.join("p1"), true),
+            TabState::new(3, p.join("u2"), false),
+        ];
+        // Visual order: p1 (idx 1), u1 (idx 0), u2 (idx 2)
+        assert_eq!(chrome_tab_target_index(&tabs, 1), Some(1));
+        assert_eq!(chrome_tab_target_index(&tabs, 2), Some(0));
+        assert_eq!(chrome_tab_target_index(&tabs, 3), Some(2));
+        assert_eq!(chrome_tab_target_index(&tabs, 4), None);
+        // Ctrl+9 always jumps to the last tab
+        assert_eq!(chrome_tab_target_index(&tabs, 9), Some(2));
     }
 }
