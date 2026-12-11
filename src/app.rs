@@ -11,19 +11,178 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+}
+
+impl ThemeMode {
+    fn toggled(self) -> Self {
+        match self {
+            Self::Dark => Self::Light,
+            Self::Light => Self::Dark,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
+
+    fn from_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "dark" => Some(Self::Dark),
+            "light" => Some(Self::Light),
+            _ => None,
+        }
+    }
+}
+
+struct Palette {
+    accent_blue: egui::Color32,
+    blue_strong: egui::Color32,
+    selected_bg: egui::Color32,
+    selected_fg: egui::Color32,
+    bg_main: egui::Color32,
+    bg_tabs: egui::Color32,
+    bg_surface: egui::Color32,
+    bg_row_alt: egui::Color32,
+    bg_hover: egui::Color32,
+    bg_tab_hover: egui::Color32,
+    bg_new_tab: egui::Color32,
+    bg_new_tab_hover: egui::Color32,
+    text_primary: egui::Color32,
+    text_secondary: egui::Color32,
+    text_tab_inactive: egui::Color32,
+    outline_subtle: egui::Color32,
+    splitter_line: egui::Color32,
+    drop_target_stroke: egui::Color32,
+    error_text: egui::Color32,
+    star_gold: egui::Color32,
+    match_bg_selected: egui::Color32,
+    match_bg_normal: egui::Color32,
+    match_fg: egui::Color32,
+    drive_bar_active: egui::Color32,
+    drive_bar_inactive: egui::Color32,
+    marquee_fill: egui::Color32,
+    sync_synced: egui::Color32,
+    sync_syncing: egui::Color32,
+    sync_cloud: egui::Color32,
+}
+
+const fn rgba(r: u8, g: u8, b: u8, a: u8) -> egui::Color32 {
+    egui::Color32::from_rgba_premultiplied(
+        ((r as u16 * a as u16) / 255) as u8,
+        ((g as u16 * a as u16) / 255) as u8,
+        ((b as u16 * a as u16) / 255) as u8,
+        a,
+    )
+}
+
 // Chrome Material 3 Dark palette
-const ACCENT_BLUE: egui::Color32 = egui::Color32::from_rgb(138, 180, 248); // #8AB4F8
-const CHROME_BLUE_STRONG: egui::Color32 = egui::Color32::from_rgb(26, 115, 232); // #1A73E8
-const CHROME_SELECTED_BG: egui::Color32 = egui::Color32::from_rgb(0, 74, 119); // #004A77
-const CHROME_SELECTED_FG: egui::Color32 = egui::Color32::from_rgb(232, 240, 254); // #E8F0FE
-const BG_DARK: egui::Color32 = egui::Color32::from_rgb(32, 33, 36); // #202124
-const BG_TABS: egui::Color32 = egui::Color32::from_rgb(27, 28, 31); // #1B1C1F
-const BG_SURFACE: egui::Color32 = egui::Color32::from_rgb(40, 42, 46); // #282A2E
-const BG_ROW_ALT: egui::Color32 = egui::Color32::from_rgb(36, 38, 42); // #24262A
-const BG_HOVER: egui::Color32 = egui::Color32::from_rgb(53, 55, 60); // #35373C
-const TEXT_PRIMARY: egui::Color32 = egui::Color32::from_rgb(232, 234, 237); // #E8EAED
-const TEXT_SECONDARY: egui::Color32 = egui::Color32::from_rgb(154, 160, 166); // #9AA0A6
-const OUTLINE_SUBTLE: egui::Color32 = egui::Color32::from_rgb(60, 64, 67); // #3C4043
+const DARK_PALETTE: Palette = Palette {
+    accent_blue: egui::Color32::from_rgb(138, 180, 248), // #8AB4F8
+    blue_strong: egui::Color32::from_rgb(26, 115, 232),  // #1A73E8
+    selected_bg: egui::Color32::from_rgb(0, 74, 119),    // #004A77
+    selected_fg: egui::Color32::from_rgb(232, 240, 254), // #E8F0FE
+    bg_main: egui::Color32::from_rgb(32, 33, 36),        // #202124
+    bg_tabs: egui::Color32::from_rgb(27, 28, 31),        // #1B1C1F
+    bg_surface: egui::Color32::from_rgb(40, 42, 46),     // #282A2E
+    bg_row_alt: egui::Color32::from_rgb(36, 38, 42),     // #24262A
+    bg_hover: egui::Color32::from_rgb(53, 55, 60),       // #35373C
+    bg_tab_hover: egui::Color32::from_rgb(42, 44, 48),   // #2A2C30
+    bg_new_tab: egui::Color32::from_rgb(44, 47, 53),     // #2C2F35
+    bg_new_tab_hover: egui::Color32::from_rgb(58, 62, 70), // #3A3E46
+    text_primary: egui::Color32::from_rgb(232, 234, 237), // #E8EAED
+    text_secondary: egui::Color32::from_rgb(154, 160, 166), // #9AA0A6
+    text_tab_inactive: egui::Color32::from_rgb(200, 203, 208), // #C8CBD0
+    outline_subtle: egui::Color32::from_rgb(60, 64, 67), // #3C4043
+    splitter_line: egui::Color32::from_rgb(55, 58, 65),  // #373A41
+    drop_target_stroke: egui::Color32::WHITE,
+    error_text: egui::Color32::LIGHT_RED,
+    star_gold: egui::Color32::from_rgb(250, 204, 21),    // #FACC15
+    match_bg_selected: egui::Color32::from_rgb(0, 82, 148),
+    match_bg_normal: egui::Color32::from_rgb(74, 58, 16),
+    match_fg: egui::Color32::from_rgb(255, 213, 79),
+    drive_bar_active: rgba(138, 180, 248, 55),
+    drive_bar_inactive: rgba(138, 180, 248, 30),
+    marquee_fill: rgba(138, 180, 248, 45),
+    sync_synced: egui::Color32::from_rgb(52, 168, 83),
+    sync_syncing: egui::Color32::from_rgb(244, 180, 0),
+    sync_cloud: egui::Color32::from_rgb(138, 180, 248),
+};
+
+// Chrome Material 3 Light palette
+const LIGHT_PALETTE: Palette = Palette {
+    accent_blue: egui::Color32::from_rgb(26, 115, 232),  // #1A73E8
+    blue_strong: egui::Color32::from_rgb(26, 115, 232),  // #1A73E8
+    selected_bg: egui::Color32::from_rgb(211, 227, 253), // #D3E3FD
+    selected_fg: egui::Color32::from_rgb(4, 30, 73),     // #041E49
+    bg_main: egui::Color32::from_rgb(255, 255, 255),     // #FFFFFF
+    bg_tabs: egui::Color32::from_rgb(241, 243, 244),     // #F1F3F4
+    bg_surface: egui::Color32::from_rgb(248, 249, 250),  // #F8F9FA
+    bg_row_alt: egui::Color32::from_rgb(248, 249, 250),  // #F8F9FA
+    bg_hover: egui::Color32::from_rgb(232, 234, 237),    // #E8EAED
+    bg_tab_hover: egui::Color32::from_rgb(228, 230, 233), // #E4E6E9
+    bg_new_tab: egui::Color32::from_rgb(232, 234, 237),  // #E8EAED
+    bg_new_tab_hover: egui::Color32::from_rgb(218, 220, 224), // #DADCE0
+    text_primary: egui::Color32::from_rgb(32, 33, 36),   // #202124
+    text_secondary: egui::Color32::from_rgb(95, 99, 104), // #5F6368
+    text_tab_inactive: egui::Color32::from_rgb(60, 64, 67), // #3C4043
+    outline_subtle: egui::Color32::from_rgb(218, 220, 224), // #DADCE0
+    splitter_line: egui::Color32::from_rgb(218, 220, 224), // #DADCE0
+    drop_target_stroke: egui::Color32::from_rgb(26, 115, 232), // #1A73E8
+    error_text: egui::Color32::from_rgb(217, 48, 37),    // #D93025
+    star_gold: egui::Color32::from_rgb(217, 119, 6),     // #D97706
+    match_bg_selected: egui::Color32::from_rgb(168, 199, 250),
+    match_bg_normal: egui::Color32::from_rgb(254, 240, 138),
+    match_fg: egui::Color32::from_rgb(32, 33, 36),
+    drive_bar_active: rgba(26, 115, 232, 48),
+    drive_bar_inactive: rgba(26, 115, 232, 24),
+    marquee_fill: rgba(26, 115, 232, 35),
+    sync_synced: egui::Color32::from_rgb(30, 142, 62),
+    sync_syncing: egui::Color32::from_rgb(227, 116, 0),
+    sync_cloud: egui::Color32::from_rgb(26, 115, 232),
+};
+
+impl Palette {
+    const fn for_theme(theme: ThemeMode) -> &'static Self {
+        match theme {
+            ThemeMode::Dark => &DARK_PALETTE,
+            ThemeMode::Light => &LIGHT_PALETTE,
+        }
+    }
+}
+
+fn apply_theme(ctx: &egui::Context, theme: ThemeMode) {
+    let p = Palette::for_theme(theme);
+    let mut visuals = match theme {
+        ThemeMode::Dark => egui::Visuals::dark(),
+        ThemeMode::Light => egui::Visuals::light(),
+    };
+    visuals.panel_fill = p.bg_main;
+    visuals.window_fill = p.bg_surface;
+    visuals.extreme_bg_color = p.bg_tabs;
+    visuals.faint_bg_color = p.bg_row_alt;
+    visuals.override_text_color = Some(p.text_primary);
+    visuals.selection.bg_fill = p.selected_bg;
+    visuals.selection.stroke = egui::Stroke::new(1.0, p.accent_blue);
+    visuals.widgets.noninteractive.bg_fill = p.bg_main;
+    visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, p.text_secondary);
+    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, p.outline_subtle);
+    visuals.widgets.inactive.bg_fill = p.bg_surface;
+    visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, p.text_primary);
+    visuals.widgets.hovered.bg_fill = p.bg_hover;
+    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, p.text_primary);
+    visuals.widgets.active.bg_fill = p.selected_bg;
+    visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0, p.selected_fg);
+    visuals.window_corner_radius = egui::CornerRadius::same(10);
+    ctx.set_visuals(visuals);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveViewMode {
@@ -212,6 +371,7 @@ fn highlighted_name_job(
     query: &str,
     base_color: egui::Color32,
     is_selected: bool,
+    pal: &Palette,
 ) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     let font_id = egui::FontId::proportional(12.5);
@@ -249,11 +409,11 @@ fn highlighted_name_job(
     }
 
     let match_bg = if is_selected {
-        egui::Color32::from_rgb(0, 82, 148)
+        pal.match_bg_selected
     } else {
-        egui::Color32::from_rgb(74, 58, 16)
+        pal.match_bg_normal
     };
-    let match_fg = egui::Color32::from_rgb(255, 213, 79);
+    let match_fg = pal.match_fg;
     let match_fmt = egui::TextFormat {
         font_id,
         color: match_fg,
@@ -300,22 +460,25 @@ fn highlighted_name_job(
     job
 }
 
-fn sync_badge(status: CloudSyncStatus) -> Option<(&'static str, egui::Color32, &'static str)> {
+fn sync_badge(
+    status: CloudSyncStatus,
+    pal: &Palette,
+) -> Option<(&'static str, egui::Color32, &'static str)> {
     match status {
         CloudSyncStatus::None => None,
         CloudSyncStatus::Synced => Some((
             "✓",
-            egui::Color32::from_rgb(52, 168, 83),
+            pal.sync_synced,
             "Google Drive / Cloud: Synced locally",
         )),
         CloudSyncStatus::Syncing => Some((
             "↻",
-            egui::Color32::from_rgb(244, 180, 0),
+            pal.sync_syncing,
             "Google Drive / Cloud: Uploading / Syncing...",
         )),
         CloudSyncStatus::CloudOnly => Some((
             "☁",
-            egui::Color32::from_rgb(138, 180, 248),
+            pal.sync_cloud,
             "Google Drive / Cloud: Online-only",
         )),
     }
@@ -394,6 +557,7 @@ struct SessionData {
     pinned_height: f32,
     name_col_width: f32,
     thumb_size: f32,
+    theme: ThemeMode,
     window: WindowPrefs,
     path_sorts: HashMap<PathBuf, (SortBy, SortOrder)>,
     path_views: HashMap<PathBuf, ActiveViewMode>,
@@ -436,6 +600,7 @@ fn save_session_to(
     pinned_height: f32,
     name_col_width: f32,
     thumb_size: f32,
+    theme: ThemeMode,
     window: &WindowPrefs,
     path_sorts: &HashMap<PathBuf, (SortBy, SortOrder)>,
     path_views: &HashMap<PathBuf, ActiveViewMode>,
@@ -445,8 +610,9 @@ fn save_session_to(
         let _ = std::fs::create_dir_all(parent);
     }
     let max_flag = if window.maximized { 1 } else { 0 };
+    let theme_str = theme.as_str();
     let mut out = format!(
-        "active={active_tab}\ntabs_width={tabs_width:.1}\npinned_height={pinned_height:.1}\nname_col_width={name_col_width:.1}\nthumb_size={thumb_size:.1}\nwin_maximized={max_flag}\nwin_size={:.1},{:.1}\n",
+        "active={active_tab}\ntabs_width={tabs_width:.1}\npinned_height={pinned_height:.1}\nname_col_width={name_col_width:.1}\nthumb_size={thumb_size:.1}\ntheme={theme_str}\nwin_maximized={max_flag}\nwin_size={:.1},{:.1}\n",
         window.size[0], window.size[1]
     );
     if let Some([x, y]) = window.pos {
@@ -482,6 +648,7 @@ fn load_session_from(path: &Path) -> Option<SessionData> {
     let mut pinned_height = 48.0f32;
     let mut name_col_width = 320.0f32;
     let mut thumb_size = 132.0f32;
+    let mut theme = ThemeMode::Dark;
     let mut window = WindowPrefs::default();
     let mut tabs = Vec::new();
     let mut path_sorts = HashMap::new();
@@ -509,6 +676,10 @@ fn load_session_from(path: &Path) -> Option<SessionData> {
         } else if let Some(rest) = line.strip_prefix("thumb_size=") {
             if let Ok(s) = rest.trim().parse::<f32>() {
                 thumb_size = s.clamp(80.0, 320.0);
+            }
+        } else if let Some(rest) = line.strip_prefix("theme=") {
+            if let Some(t) = ThemeMode::from_str(rest) {
+                theme = t;
             }
         } else if let Some(rest) = line.strip_prefix("view|") {
             if let Some((v_str, dir)) = rest.split_once('|') {
@@ -568,6 +739,7 @@ fn load_session_from(path: &Path) -> Option<SessionData> {
             pinned_height,
             name_col_width,
             thumb_size,
+            theme,
             window,
             path_sorts,
             path_views,
@@ -744,6 +916,7 @@ pub struct FileManagerApp {
     pinned_height: f32,
     name_col_width: f32,
     thumb_size: f32,
+    theme: ThemeMode,
     window_prefs: WindowPrefs,
     path_sorts: HashMap<PathBuf, (SortBy, SortOrder)>,
     path_views: HashMap<PathBuf, ActiveViewMode>,
@@ -771,25 +944,6 @@ pub struct FileManagerApp {
 
 impl FileManagerApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = BG_DARK;
-        visuals.window_fill = BG_SURFACE;
-        visuals.extreme_bg_color = BG_TABS;
-        visuals.faint_bg_color = BG_ROW_ALT;
-        visuals.override_text_color = Some(TEXT_PRIMARY);
-        visuals.selection.bg_fill = CHROME_SELECTED_BG;
-        visuals.selection.stroke = egui::Stroke::new(1.0, ACCENT_BLUE);
-        visuals.widgets.noninteractive.bg_fill = BG_DARK;
-        visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, TEXT_SECONDARY);
-        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, OUTLINE_SUBTLE);
-        visuals.widgets.inactive.bg_fill = BG_SURFACE;
-        visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, TEXT_PRIMARY);
-        visuals.widgets.hovered.bg_fill = BG_HOVER;
-        visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, TEXT_PRIMARY);
-        visuals.widgets.active.bg_fill = CHROME_SELECTED_BG;
-        visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0, CHROME_SELECTED_FG);
-        visuals.window_corner_radius = egui::CornerRadius::same(10);
-        cc.egui_ctx.set_visuals(visuals);
         cc.egui_ctx.global_style_mut(|s| {
             s.animation_time = 0.0;
             s.interaction.tooltip_delay = 0.0;
@@ -804,11 +958,13 @@ impl FileManagerApp {
                 pinned_height: 48.0,
                 name_col_width: 320.0,
                 thumb_size: 132.0,
+                theme: ThemeMode::Dark,
                 window: WindowPrefs::default(),
                 path_sorts: HashMap::new(),
                 path_views: HashMap::new(),
                 favorites: HashSet::new(),
             });
+        apply_theme(&cc.egui_ctx, session.theme);
         let tabs = session.tabs;
         let active_tab = session.active_tab;
         let next_tab_id = tabs.iter().map(|t| t.id).max().unwrap_or(0) + 1;
@@ -964,6 +1120,7 @@ impl FileManagerApp {
             pinned_height: session.pinned_height,
             name_col_width: session.name_col_width,
             thumb_size: session.thumb_size,
+            theme: session.theme,
             window_prefs: session.window,
             path_sorts: session.path_sorts,
             path_views: session.path_views,
@@ -993,6 +1150,10 @@ impl FileManagerApp {
         app
     }
 
+    fn palette(&self) -> &'static Palette {
+        Palette::for_theme(self.theme)
+    }
+
     fn tab(&self) -> &TabState {
         &self.tabs[self.active_tab]
     }
@@ -1011,6 +1172,7 @@ impl FileManagerApp {
                 self.pinned_height,
                 self.name_col_width,
                 self.thumb_size,
+                self.theme,
                 &self.window_prefs,
                 &self.path_sorts,
                 &self.path_views,
@@ -2220,10 +2382,11 @@ impl FileManagerApp {
         drop_target: &mut Option<PathBuf>,
         actions: &mut Vec<PendingAction>,
     ) {
+        let pal = self.palette();
         let cur_path = &self.tab().current_path;
         egui::Frame::NONE
-            .fill(BG_SURFACE)
-            .stroke(egui::Stroke::new(1.0, OUTLINE_SUBTLE))
+            .fill(pal.bg_surface)
+            .stroke(egui::Stroke::new(1.0, pal.outline_subtle))
             .corner_radius(6.0)
             .inner_margin(egui::Margin::same(5))
             .show(ui, |ui| {
@@ -2235,9 +2398,9 @@ impl FileManagerApp {
                     let is_hovered = ui.ctx().read_response(row_id).is_some_and(|r| r.hovered());
 
                     let bg = if is_active {
-                        CHROME_SELECTED_BG
+                        pal.selected_bg
                     } else if is_hovered {
-                        BG_HOVER
+                        pal.bg_hover
                     } else {
                         egui::Color32::TRANSPARENT
                     };
@@ -2271,7 +2434,7 @@ impl FileManagerApp {
                             ui.horizontal(|ui| {
                                 let mut left_rt = egui::RichText::new(title).size(11.5);
                                 if is_active {
-                                    left_rt = left_rt.color(CHROME_SELECTED_FG);
+                                    left_rt = left_rt.color(pal.selected_fg);
                                 }
                                 ui.add(egui::Label::new(left_rt).truncate());
 
@@ -2281,9 +2444,9 @@ impl FileManagerApp {
                                         let mut right_rt =
                                             egui::RichText::new(space_str).size(11.0);
                                         if is_active {
-                                            right_rt = right_rt.color(CHROME_SELECTED_FG);
+                                            right_rt = right_rt.color(pal.selected_fg);
                                         } else {
-                                            right_rt = right_rt.color(TEXT_SECONDARY);
+                                            right_rt = right_rt.color(pal.text_secondary);
                                         }
                                         ui.label(right_rt);
                                     },
@@ -2298,9 +2461,9 @@ impl FileManagerApp {
                         let mut fill_rect = r;
                         fill_rect.set_width(r.width() * frac);
                         let fill_color = if is_active {
-                            egui::Color32::from_rgba_unmultiplied(138, 180, 248, 55)
+                            pal.drive_bar_active
                         } else {
-                            egui::Color32::from_rgba_unmultiplied(138, 180, 248, 30)
+                            pal.drive_bar_inactive
                         };
                         ui.painter().rect_filled(fill_rect, 4.0, fill_color);
                     }
@@ -2314,7 +2477,7 @@ impl FileManagerApp {
                         ui.painter().rect_stroke(
                             card_row.response.rect,
                             4.0,
-                            egui::Stroke::new(1.5, egui::Color32::WHITE),
+                            egui::Stroke::new(1.5, pal.drop_target_stroke),
                             egui::StrokeKind::Inside,
                         );
                         *drop_target = Some(drive.root.clone());
@@ -2356,6 +2519,7 @@ impl FileManagerApp {
             .collect();
         let has_any_pinned = self.tabs.iter().any(|t| t.pinned);
 
+        let pal = self.palette();
         let drag_payload_ref = &self.drag_payload;
         let draw_tab = |ui: &mut egui::Ui,
                         idx: usize,
@@ -2371,9 +2535,9 @@ impl FileManagerApp {
             let is_hovered = ui.ctx().read_response(tab_id).is_some_and(|r| r.hovered());
 
             let bg = if is_active {
-                BG_HOVER
+                pal.bg_hover
             } else if is_hovered {
-                egui::Color32::from_rgb(42, 44, 48)
+                pal.bg_tab_hover
             } else {
                 egui::Color32::TRANSPARENT
             };
@@ -2382,9 +2546,9 @@ impl FileManagerApp {
                 egui::Stroke::new(
                     1.0,
                     if is_active {
-                        ACCENT_BLUE
+                        pal.accent_blue
                     } else {
-                        OUTLINE_SUBTLE
+                        pal.outline_subtle
                     },
                 )
             } else {
@@ -2400,9 +2564,9 @@ impl FileManagerApp {
                     ui.set_width(ui.available_width());
                     if tab.pinned {
                         let base_color = if is_active {
-                            TEXT_PRIMARY
+                            pal.text_primary
                         } else {
-                            egui::Color32::from_rgb(200, 203, 208)
+                            pal.text_tab_inactive
                         };
                         let name_job = highlighted_name_job(
                             "📁",
@@ -2410,6 +2574,7 @@ impl FileManagerApp {
                             "",
                             base_color,
                             is_active,
+                            pal,
                         );
                         ui.allocate_ui_with_layout(
                             egui::vec2(ui.available_width(), 18.0),
@@ -2421,9 +2586,9 @@ impl FileManagerApp {
                     } else {
                         ui.horizontal(|ui| {
                             let base_color = if is_active {
-                                TEXT_PRIMARY
+                                pal.text_primary
                             } else {
-                                egui::Color32::from_rgb(200, 203, 208)
+                                pal.text_tab_inactive
                             };
                             let name_job = highlighted_name_job(
                                 "📁",
@@ -2431,6 +2596,7 @@ impl FileManagerApp {
                                 "",
                                 base_color,
                                 is_active,
+                                pal,
                             );
 
                             let show_close = is_active || is_hovered;
@@ -2455,7 +2621,7 @@ impl FileManagerApp {
                                                 egui::Button::new(
                                                     egui::RichText::new("×")
                                                         .size(13.0)
-                                                        .color(TEXT_SECONDARY),
+                                                        .color(pal.text_secondary),
                                                 )
                                                 .frame(false),
                                             )
@@ -2505,7 +2671,7 @@ impl FileManagerApp {
                 ui.painter().rect_stroke(
                     tab_resp.rect,
                     10.0,
-                    egui::Stroke::new(2.0, egui::Color32::WHITE),
+                    egui::Stroke::new(2.0, pal.drop_target_stroke),
                     egui::StrokeKind::Inside,
                 );
                 *drop_target = Some(tab.current_path.clone());
@@ -2553,9 +2719,9 @@ impl FileManagerApp {
             }
             let line_y = split_rect.center().y;
             let line_color = if split_active {
-                ACCENT_BLUE
+                pal.accent_blue
             } else {
-                egui::Color32::from_rgb(55, 58, 65)
+                pal.splitter_line
             };
             ui.painter().line_segment(
                 [
@@ -2600,9 +2766,9 @@ impl FileManagerApp {
                 let btn_id = ui.scope_id().with("chrome_new_tab_btn");
                 let is_hovered = ui.ctx().read_response(btn_id).is_some_and(|r| r.hovered());
                 let fill = if is_hovered {
-                    egui::Color32::from_rgb(58, 62, 70)
+                    pal.bg_new_tab_hover
                 } else {
-                    egui::Color32::from_rgb(44, 47, 53)
+                    pal.bg_new_tab
                 };
                 let frame_out = egui::Frame::NONE
                     .fill(fill)
@@ -2616,7 +2782,7 @@ impl FileManagerApp {
                                 ui.label(
                                     egui::RichText::new("+")
                                         .size(14.0)
-                                        .color(TEXT_PRIMARY),
+                                        .color(pal.text_primary),
                                 );
                             },
                         );
@@ -2660,6 +2826,7 @@ impl FileManagerApp {
         ui: &mut egui::Ui,
         div_xs: &mut Vec<f32>,
         gate_rects: &[egui::Rect],
+        pal: &Palette,
     ) {
         let (rect, _) = ui.allocate_exact_size(
             egui::vec2(1.0, ui.available_height()),
@@ -2683,22 +2850,22 @@ impl FileManagerApp {
                 painter.rect_filled(
                     egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x, cut_top)),
                     0.0,
-                    ACCENT_BLUE,
+                    pal.accent_blue,
                 );
             }
             if rect.bottom() > cut_bottom {
                 painter.rect_filled(
                     egui::Rect::from_min_max(egui::pos2(rect.min.x, cut_bottom), rect.max),
                     0.0,
-                    ACCENT_BLUE,
+                    pal.accent_blue,
                 );
             }
         } else {
-            painter.rect_filled(rect, 0.0, ACCENT_BLUE);
+            painter.rect_filled(rect, 0.0, pal.accent_blue);
         }
     }
 
-    fn draw_path_gate_bridge(ui: &egui::Ui, row_rect: egui::Rect, div_x: f32) {
+    fn draw_path_gate_bridge(ui: &egui::Ui, row_rect: egui::Rect, div_x: f32, pal: &Palette) {
         let left = row_rect.right() - 3.0;
         let right = div_x + 0.5;
         if right <= left {
@@ -2709,8 +2876,8 @@ impl FileManagerApp {
             egui::pos2(right, row_rect.bottom()),
         );
         let p = ui.painter();
-        p.rect_filled(bridge_rect, 0.0, CHROME_SELECTED_BG);
-        let stroke = egui::Stroke::new(1.5, ACCENT_BLUE);
+        p.rect_filled(bridge_rect, 0.0, pal.selected_bg);
+        let stroke = egui::Stroke::new(1.5, pal.accent_blue);
         p.line_segment(
             [
                 egui::pos2(left, row_rect.top() + 0.75),
@@ -2731,26 +2898,27 @@ impl FileManagerApp {
         ui: &mut egui::Ui,
         title: &str,
         tooltip: &str,
+        pal: &Palette,
     ) -> egui::Response {
         let strip_w = 24.0;
         let strip_h = ui.available_height();
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(strip_w, strip_h), egui::Sense::click());
         let is_hovered = resp.hovered();
         if is_hovered {
-            ui.painter().rect_filled(rect, 4.0, BG_HOVER);
+            ui.painter().rect_filled(rect, 4.0, pal.bg_hover);
         }
 
         let galley = ui.painter().layout_no_wrap(
             title.to_string(),
             egui::FontId::proportional(12.0),
-            if is_hovered { TEXT_PRIMARY } else { TEXT_SECONDARY },
+            if is_hovered { pal.text_primary } else { pal.text_secondary },
         );
         // Rotate -90 deg so text reads bottom-to-top along the left strip
         let text_pos = egui::pos2(
             rect.center().x - galley.size().y * 0.5,
             rect.top() + 12.0 + galley.size().x,
         );
-        let mut shape = egui::epaint::TextShape::new(text_pos, galley, TEXT_SECONDARY);
+        let mut shape = egui::epaint::TextShape::new(text_pos, galley, pal.text_secondary);
         shape.angle = -std::f32::consts::FRAC_PI_2;
         ui.painter().add(shape);
 
@@ -2766,6 +2934,7 @@ impl FileManagerApp {
         gate_rects: &mut Vec<egui::Rect>,
         actions: &mut Vec<PendingAction>,
     ) {
+        let pal = self.palette();
         if collapsed {
             let cur_drive = self
                 .drives
@@ -2777,6 +2946,7 @@ impl FileManagerApp {
                 ui,
                 "This PC",
                 "This PC (click to open drive root)",
+                pal,
             );
             if resp.clicked() {
                 if let Some(root) = cur_drive {
@@ -2821,11 +2991,11 @@ impl FileManagerApp {
                                 .is_some_and(|r| r.hovered());
 
                             let row_bg = if is_active {
-                                CHROME_SELECTED_BG
+                                pal.selected_bg
                             } else if is_hovered {
-                                BG_HOVER
+                                pal.bg_hover
                             } else if d_idx % 2 == 1 {
-                                BG_ROW_ALT
+                                pal.bg_row_alt
                             } else {
                                 egui::Color32::TRANSPARENT
                             };
@@ -2834,7 +3004,7 @@ impl FileManagerApp {
                             let frame_inner = egui::Frame::NONE
                                 .fill(row_bg)
                                 .stroke(if is_active {
-                                    egui::Stroke::new(1.5, ACCENT_BLUE)
+                                    egui::Stroke::new(1.5, pal.accent_blue)
                                 } else {
                                     egui::Stroke::NONE
                                 })
@@ -2864,7 +3034,7 @@ impl FileManagerApp {
                                             .size(12.5);
                                             if is_active {
                                                 label_text =
-                                                    label_text.color(CHROME_SELECTED_FG);
+                                                    label_text.color(pal.selected_fg);
                                             }
                                             ui.label(label_text);
                                             ui.with_layout(
@@ -2874,9 +3044,9 @@ impl FileManagerApp {
                                                         egui::RichText::new(free_str).size(11.5);
                                                     if is_active {
                                                         free_rt =
-                                                            free_rt.color(CHROME_SELECTED_FG);
+                                                            free_rt.color(pal.selected_fg);
                                                     } else {
-                                                        free_rt = free_rt.color(TEXT_SECONDARY);
+                                                        free_rt = free_rt.color(pal.text_secondary);
                                                     }
                                                     ui.label(free_rt);
                                                 },
@@ -2894,9 +3064,9 @@ impl FileManagerApp {
                                     egui::pos2(r.right() - 4.0, r.bottom()),
                                 );
                                 let fill_color = if is_active {
-                                    CHROME_SELECTED_FG
+                                    pal.selected_fg
                                 } else {
-                                    ACCENT_BLUE
+                                    pal.accent_blue
                                 };
                                 let mut fill_rect = bar_rect;
                                 fill_rect.set_width(bar_rect.width() * frac);
@@ -2916,7 +3086,7 @@ impl FileManagerApp {
                                 ui.painter().rect_stroke(
                                     frame_inner.response.rect,
                                     2.0,
-                                    egui::Stroke::new(1.5, egui::Color32::WHITE),
+                                    egui::Stroke::new(1.5, pal.drop_target_stroke),
                                     egui::StrokeKind::Inside,
                                 );
                                 *drop_target = Some(drive.root.clone());
@@ -2943,6 +3113,7 @@ impl FileManagerApp {
         div_xs: &mut Vec<f32>,
         actions: &mut Vec<PendingAction>,
     ) {
+        let pal = self.palette();
         let cols = std::sync::Arc::clone(&self.tab().ancestor_columns);
         if cols.is_empty() {
             return;
@@ -2958,7 +3129,7 @@ impl FileManagerApp {
             .collect();
 
         for (idx, (dir_path, folders)) in cols.iter().enumerate() {
-            Self::draw_blue_divider(ui, div_xs, gate_rects);
+            Self::draw_blue_divider(ui, div_xs, gate_rects, pal);
 
             let col_title = dir_path
                 .file_name()
@@ -2975,6 +3146,7 @@ impl FileManagerApp {
                     ui,
                     &col_title,
                     &dir_path.to_string_lossy(),
+                    pal,
                 );
                 if resp.clicked() {
                     actions.push(PendingAction::Navigate(dir_path.clone()));
@@ -2983,7 +3155,7 @@ impl FileManagerApp {
                     ui.painter().rect_stroke(
                         resp.rect,
                         2.0,
-                        egui::Stroke::new(1.5, egui::Color32::WHITE),
+                        egui::Stroke::new(1.5, pal.drop_target_stroke),
                         egui::StrokeKind::Inside,
                     );
                     *drop_target = Some(dir_path.clone());
@@ -3067,19 +3239,19 @@ impl FileManagerApp {
                                     .is_some_and(|r| r.hovered());
 
                                 let row_bg = if is_in_chain {
-                                    CHROME_SELECTED_BG
+                                    pal.selected_bg
                                 } else if is_hovered {
-                                    BG_HOVER
+                                    pal.bg_hover
                                 } else {
                                     egui::Color32::TRANSPARENT
                                 };
 
                                 let base_color = if is_in_chain {
-                                    CHROME_SELECTED_FG
+                                    pal.selected_fg
                                 } else if item.is_hidden {
-                                    TEXT_SECONDARY
+                                    pal.text_secondary
                                 } else {
-                                    TEXT_PRIMARY
+                                    pal.text_primary
                                 };
                                 let name_job = highlighted_name_job(
                                     entry_icon(item),
@@ -3087,12 +3259,13 @@ impl FileManagerApp {
                                     "",
                                     base_color,
                                     is_in_chain,
+                                    pal,
                                 );
 
                                 let frame_inner = egui::Frame::NONE
                                     .fill(row_bg)
                                     .stroke(if is_in_chain {
-                                        egui::Stroke::new(1.5, ACCENT_BLUE)
+                                        egui::Stroke::new(1.5, pal.accent_blue)
                                     } else {
                                         egui::Stroke::NONE
                                     })
@@ -3113,7 +3286,7 @@ impl FileManagerApp {
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 3.0;
                                             if let Some((badge, color, tip)) =
-                                                sync_badge(item.sync_status)
+                                                sync_badge(item.sync_status, pal)
                                             {
                                                 ui.label(
                                                     egui::RichText::new(badge)
@@ -3127,7 +3300,7 @@ impl FileManagerApp {
                                                 ui.label(
                                                     egui::RichText::new("★")
                                                         .size(11.0)
-                                                        .color(egui::Color32::from_rgb(250, 204, 21)),
+                                                        .color(pal.star_gold),
                                                 )
                                                 .on_hover_text("Favorite (pinned to top)");
                                             }
@@ -3162,7 +3335,7 @@ impl FileManagerApp {
                                     ui.painter().rect_stroke(
                                         frame_inner.response.rect,
                                         2.0,
-                                        egui::Stroke::new(1.5, egui::Color32::WHITE),
+                                        egui::Stroke::new(1.5, pal.drop_target_stroke),
                                         egui::StrokeKind::Inside,
                                     );
                                     *drop_target = Some(item.path.clone());
@@ -3198,7 +3371,7 @@ impl FileManagerApp {
                 ui.painter().rect_stroke(
                     col_full_rect,
                     4.0,
-                    egui::Stroke::new(1.5, ACCENT_BLUE),
+                    egui::Stroke::new(1.5, pal.accent_blue),
                     egui::StrokeKind::Inside,
                 );
                 *drop_target = Some(dir_path.clone());
@@ -3350,7 +3523,7 @@ impl FileManagerApp {
         }
         ui.separator();
         if ui
-            .button(egui::RichText::new("Move to Recycle Bin (Del)").color(egui::Color32::LIGHT_RED))
+            .button(egui::RichText::new("Move to Recycle Bin (Del)").color(self.palette().error_text))
             .clicked()
         {
             actions.push(PendingAction::RequestTrash(targets));
@@ -3367,7 +3540,8 @@ impl FileManagerApp {
         div_xs: &mut Vec<f32>,
         actions: &mut Vec<PendingAction>,
     ) {
-        Self::draw_blue_divider(ui, div_xs, gate_rects);
+        let pal = self.palette();
+        Self::draw_blue_divider(ui, div_xs, gate_rects, pal);
 
         let folder_title = self.tab().folder_name();
 
@@ -3522,8 +3696,8 @@ impl FileManagerApp {
                         "Filter:"
                     };
                     egui::Frame::NONE
-                        .fill(CHROME_SELECTED_BG)
-                        .stroke(egui::Stroke::new(1.0, ACCENT_BLUE))
+                        .fill(pal.selected_bg)
+                        .stroke(egui::Stroke::new(1.0, pal.accent_blue))
                         .corner_radius(6.0)
                         .inner_margin(egui::Margin::symmetric(10, 6))
                         .show(ui, |ui| {
@@ -3532,7 +3706,7 @@ impl FileManagerApp {
                                 ui.label(
                                     egui::RichText::new(format!("{label_prefix} {query}"))
                                         .size(12.5)
-                                        .color(CHROME_SELECTED_FG),
+                                        .color(pal.selected_fg),
                                 );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -3542,7 +3716,7 @@ impl FileManagerApp {
                                                 egui::Button::new(
                                                     egui::RichText::new("×")
                                                         .size(13.0)
-                                                        .color(egui::Color32::WHITE),
+                                                        .color(pal.selected_fg),
                                                 )
                                                 .frame(false),
                                             )
@@ -3644,7 +3818,7 @@ impl FileManagerApp {
                         ],
                         egui::Stroke::new(
                             if div_active { 2.0 } else { 1.0 },
-                            if div_active { ACCENT_BLUE } else { OUTLINE_SUBTLE },
+                            if div_active { pal.accent_blue } else { pal.outline_subtle },
                         ),
                     );
                     if div_resp.dragged() {
@@ -3859,18 +4033,18 @@ impl FileManagerApp {
                                         let tile_resp = tile_resp.on_hover_text(&entry.name);
 
                                         let bg = if is_selected {
-                                            CHROME_SELECTED_BG
+                                            pal.selected_bg
                                         } else if is_hovered {
-                                            BG_HOVER
+                                            pal.bg_hover
                                         } else {
-                                            BG_SURFACE
+                                            pal.bg_surface
                                         };
                                         let stroke = if is_selected {
-                                            egui::Stroke::new(2.0, ACCENT_BLUE)
+                                            egui::Stroke::new(2.0, pal.accent_blue)
                                         } else if is_hovered {
-                                            egui::Stroke::new(1.0, ACCENT_BLUE)
+                                            egui::Stroke::new(1.0, pal.accent_blue)
                                         } else {
-                                            egui::Stroke::new(1.0, OUTLINE_SUBTLE)
+                                            egui::Stroke::new(1.0, pal.outline_subtle)
                                         };
 
                                         let is_thumb_media = !entry.is_dir
@@ -3888,7 +4062,7 @@ impl FileManagerApp {
                                         let p = ui.painter();
 
                                         if let Some(tex) = self.thumb_cache.get(&entry.path) {
-                                            p.rect_filled(tile_rect, 6.0, BG_SURFACE);
+                                            p.rect_filled(tile_rect, 6.0, pal.bg_surface);
                                             let tex_sz = tex.resolution_vec2();
                                             let scale = (tile_rect.width() / tex_sz.x)
                                                 .max(tile_rect.height() / tex_sz.y);
@@ -3911,8 +4085,9 @@ impl FileManagerApp {
                                                 "",
                                                 &entry.name,
                                                 &active_filter,
-                                                CHROME_SELECTED_FG,
+                                                egui::Color32::WHITE,
                                                 is_selected,
+                                                pal,
                                             );
                                             name_job.wrap.max_width =
                                                 (tile_rect.width() - 12.0).max(24.0);
@@ -3946,7 +4121,7 @@ impl FileManagerApp {
                                                     cap_rect.center().y - galley.size().y * 0.5,
                                                 ),
                                                 galley,
-                                                CHROME_SELECTED_FG,
+                                                egui::Color32::WHITE,
                                             );
                                         } else {
                                             p.rect_filled(tile_rect, 6.0, bg);
@@ -3959,14 +4134,14 @@ impl FileManagerApp {
                                                 egui::Align2::CENTER_CENTER,
                                                 entry_icon(entry),
                                                 egui::FontId::proportional(icon_sz),
-                                                TEXT_PRIMARY,
+                                                pal.text_primary,
                                             );
                                             let base_color = if is_selected {
-                                                CHROME_SELECTED_FG
+                                                pal.selected_fg
                                             } else if entry.is_hidden {
-                                                TEXT_SECONDARY
+                                                pal.text_secondary
                                             } else {
-                                                TEXT_PRIMARY
+                                                pal.text_primary
                                             };
                                             let mut name_job = highlighted_name_job(
                                                 "",
@@ -3974,6 +4149,7 @@ impl FileManagerApp {
                                                 &active_filter,
                                                 base_color,
                                                 is_selected,
+                                                pal,
                                             );
                                             name_job.wrap.max_width =
                                                 (tile_rect.width() - 12.0).max(24.0);
@@ -3994,7 +4170,7 @@ impl FileManagerApp {
                                         }
 
                                         if let Some((badge, color, _tip)) =
-                                            sync_badge(entry.sync_status)
+                                            sync_badge(entry.sync_status, pal)
                                         {
                                             p.text(
                                                 egui::pos2(
@@ -4016,7 +4192,7 @@ impl FileManagerApp {
                                                 egui::Align2::RIGHT_TOP,
                                                 "★",
                                                 egui::FontId::proportional(12.0),
-                                                egui::Color32::from_rgb(250, 204, 21),
+                                                pal.star_gold,
                                             );
                                         }
 
@@ -4062,7 +4238,7 @@ impl FileManagerApp {
                                             ui.painter().rect_stroke(
                                                 tile_rect,
                                                 6.0,
-                                                egui::Stroke::new(1.5, egui::Color32::WHITE),
+                                                egui::Stroke::new(1.5, pal.drop_target_stroke),
                                                 egui::StrokeKind::Inside,
                                             );
                                             *drop_target = Some(entry.path.clone());
@@ -4167,21 +4343,21 @@ impl FileManagerApp {
                                 .is_some_and(|r| r.hovered());
 
                             let row_bg = if is_selected {
-                                CHROME_SELECTED_BG
+                                pal.selected_bg
                             } else if is_hovered {
-                                BG_HOVER
+                                pal.bg_hover
                             } else if row_idx % 2 == 1 {
-                                BG_ROW_ALT
+                                pal.bg_row_alt
                             } else {
                                 egui::Color32::TRANSPARENT
                             };
 
                             let base_color = if is_selected {
-                                CHROME_SELECTED_FG
+                                pal.selected_fg
                             } else if entry.is_hidden {
-                                TEXT_SECONDARY
+                                pal.text_secondary
                             } else {
-                                TEXT_PRIMARY
+                                pal.text_primary
                             };
                             let name_job = highlighted_name_job(
                                 icon,
@@ -4189,6 +4365,7 @@ impl FileManagerApp {
                                 &active_filter,
                                 base_color,
                                 is_selected,
+                                pal,
                             );
 
                             let frame_inner = egui::Frame::NONE
@@ -4207,7 +4384,7 @@ impl FileManagerApp {
                                                 ui.set_max_width(name_w);
                                                 ui.spacing_mut().item_spacing.x = 4.0;
                                                 if let Some((badge, color, tip)) =
-                                                    sync_badge(entry.sync_status)
+                                                    sync_badge(entry.sync_status, pal)
                                                 {
                                                     ui.label(
                                                         egui::RichText::new(badge)
@@ -4221,7 +4398,7 @@ impl FileManagerApp {
                                                     ui.label(
                                                         egui::RichText::new("★")
                                                             .size(11.5)
-                                                            .color(egui::Color32::from_rgb(250, 204, 21)),
+                                                            .color(pal.star_gold),
                                                     )
                                                     .on_hover_text("Favorite (pinned to top)");
                                                 }
@@ -4301,7 +4478,7 @@ impl FileManagerApp {
                                 ui.painter().rect_stroke(
                                     frame_inner.response.rect,
                                     2.0,
-                                    egui::Stroke::new(1.5, egui::Color32::WHITE),
+                                    egui::Stroke::new(1.5, pal.drop_target_stroke),
                                     egui::StrokeKind::Inside,
                                 );
                                 *drop_target = Some(entry.path.clone());
@@ -4401,8 +4578,8 @@ impl FileManagerApp {
                             ui.painter().rect(
                                 marquee,
                                 2.0,
-                                egui::Color32::from_rgba_unmultiplied(138, 180, 248, 45),
-                                egui::Stroke::new(1.0, ACCENT_BLUE),
+                                pal.marquee_fill,
+                                egui::Stroke::new(1.0, pal.accent_blue),
                                 egui::StrokeKind::Inside,
                             );
                             let tab = &mut self.tabs[self.active_tab];
@@ -4439,7 +4616,7 @@ impl FileManagerApp {
             ui.painter().rect_stroke(
                 details_full_rect,
                 4.0,
-                egui::Stroke::new(1.5, ACCENT_BLUE),
+                egui::Stroke::new(1.5, pal.accent_blue),
                 egui::StrokeKind::Inside,
             );
             *drop_target = Some(cur_dir);
@@ -4588,7 +4765,7 @@ impl FileManagerApp {
                             if ui
                                 .button(
                                     egui::RichText::new("Replace")
-                                        .color(egui::Color32::LIGHT_RED),
+                                        .color(self.palette().error_text),
                                 )
                                 .clicked()
                             {
@@ -4777,7 +4954,7 @@ impl FileManagerApp {
                                                         egui::RichText::new(*title)
                                                             .size(12.5)
                                                             .strong()
-                                                            .color(ACCENT_BLUE),
+                                                            .color(self.palette().accent_blue),
                                                     );
                                                     ui.end_row();
                                                     for (keys, desc) in *items {
@@ -4785,12 +4962,12 @@ impl FileManagerApp {
                                                             egui::RichText::new(*keys)
                                                                 .size(11.5)
                                                                 .strong()
-                                                                .color(TEXT_PRIMARY),
+                                                                .color(self.palette().text_primary),
                                                         );
                                                         ui.label(
                                                             egui::RichText::new(*desc)
                                                                 .size(11.5)
-                                                                .color(TEXT_SECONDARY),
+                                                                .color(self.palette().text_secondary),
                                                         );
                                                         ui.end_row();
                                                     }
@@ -5102,12 +5279,13 @@ impl eframe::App for FileManagerApp {
         let mut drop_target: Option<PathBuf> = None;
         self.handle_shortcuts(&ctx, &mut actions);
 
+        let pal = self.palette();
         let tabs_panel_resp = egui::Panel::right("vertical_tabs")
             .resizable(true)
             .default_size(self.tabs_width)
             .min_size(100.0)
             .max_size(420.0)
-            .frame(egui::Frame::side_top_panel(ui.style()).fill(BG_TABS))
+            .frame(egui::Frame::side_top_panel(ui.style()).fill(pal.bg_tabs))
             .show(ui, |ui| {
                 self.show_vertical_tabs(ui, &mut drop_target, &mut actions);
             });
@@ -5146,13 +5324,13 @@ impl eframe::App for FileManagerApp {
                         egui::Label::new(
                             egui::RichText::new(detail)
                                 .size(11.5)
-                                .color(ACCENT_BLUE),
+                                .color(pal.accent_blue),
                         )
                         .truncate(),
                     );
                 } else {
                     let status_color = if self.status_is_error {
-                        egui::Color32::LIGHT_RED
+                        pal.error_text
                     } else {
                         ui.visuals().text_color()
                     };
@@ -5206,7 +5384,7 @@ impl eframe::App for FileManagerApp {
                         .small_button(
                             egui::RichText::new("🗑 Recycle Bin")
                                 .size(11.0)
-                                .color(TEXT_SECONDARY),
+                                .color(pal.text_secondary),
                         )
                         .on_hover_text("Open Windows Recycle Bin")
                         .clicked()
@@ -5218,14 +5396,14 @@ impl eframe::App for FileManagerApp {
                         ui.label(
                             egui::RichText::new("Downloading...")
                                 .size(11.5)
-                                .color(ACCENT_BLUE),
+                                .color(pal.accent_blue),
                         );
                     } else if let Some(info) = &self.update_available {
                         if ui
                             .button(
                                 egui::RichText::new(format!("Update {}", info.version))
                                     .size(11.5)
-                                    .color(ACCENT_BLUE),
+                                    .color(pal.accent_blue),
                             )
                             .on_hover_text(format!("Download and install {}", info.asset_name))
                             .clicked()
@@ -5236,7 +5414,7 @@ impl eframe::App for FileManagerApp {
                         ui.label(
                             egui::RichText::new("Checking...")
                                 .size(11.5)
-                                .color(TEXT_SECONDARY),
+                                .color(pal.text_secondary),
                         );
                     } else if ui
                         .small_button(
@@ -5245,7 +5423,7 @@ impl eframe::App for FileManagerApp {
                                 env!("CARGO_PKG_VERSION")
                             ))
                             .size(11.0)
-                            .color(TEXT_SECONDARY),
+                            .color(pal.text_secondary),
                         )
                         .on_hover_text(format!(
                             "Current version v{} — check GitHub Releases",
@@ -5256,11 +5434,29 @@ impl eframe::App for FileManagerApp {
                         actions.push(PendingAction::CheckForUpdates);
                     }
                     ui.separator();
+                    let (theme_label, theme_tip) = match self.theme {
+                        ThemeMode::Dark => ("☀ Light", "Switch to Light theme"),
+                        ThemeMode::Light => ("🌙 Dark", "Switch to Dark theme"),
+                    };
+                    if ui
+                        .small_button(
+                            egui::RichText::new(theme_label)
+                                .size(11.0)
+                                .color(self.palette().text_secondary),
+                        )
+                        .on_hover_text(theme_tip)
+                        .clicked()
+                    {
+                        self.theme = self.theme.toggled();
+                        apply_theme(&ctx, self.theme);
+                        self.save_session();
+                    }
+                    ui.separator();
                     if ui
                         .small_button(
                             egui::RichText::new("Shortcuts")
                                 .size(11.0)
-                                .color(TEXT_SECONDARY),
+                                .color(self.palette().text_secondary),
                         )
                         .on_hover_text("Show keyboard & mouse shortcuts")
                         .clicked()
@@ -5279,7 +5475,7 @@ impl eframe::App for FileManagerApp {
                                     .button(
                                         egui::RichText::new("Undo (Ctrl+Z)")
                                             .size(11.5)
-                                            .color(ACCENT_BLUE),
+                                            .color(pal.accent_blue),
                                     )
                                     .clicked()
                                 {
@@ -5288,7 +5484,7 @@ impl eframe::App for FileManagerApp {
                                 ui.label(
                                     egui::RichText::new(&last_undo.label)
                                         .size(11.5)
-                                        .color(TEXT_SECONDARY),
+                                        .color(pal.text_secondary),
                                 );
                             } else {
                                 self.show_undo_toast = false;
@@ -5300,7 +5496,7 @@ impl eframe::App for FileManagerApp {
         });
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::central_panel(ui.style()).fill(BG_DARK))
+            .frame(egui::Frame::central_panel(ui.style()).fill(pal.bg_main))
             .show(ui, |ui| {
                 // Register background context menu BEFORE child widgets so children receive clicks first.
                 let bg_resp = ui.interact(
@@ -5431,7 +5627,7 @@ impl eframe::App for FileManagerApp {
                 });
                 for rect in gate_rects {
                     if let Some(&div_x) = div_xs.iter().find(|&&x| x > rect.right() - 2.0) {
-                        Self::draw_path_gate_bridge(ui, rect, div_x);
+                        Self::draw_path_gate_bridge(ui, rect, div_x, pal);
                     }
                 }
             });
@@ -5475,7 +5671,7 @@ impl eframe::App for FileManagerApp {
                 } else if is_copy {
                     ("Copy", egui::Color32::from_rgb(30, 142, 62))
                 } else {
-                    ("Move", CHROME_BLUE_STRONG)
+                    ("Move", pal.blue_strong)
                 };
                 let text = format!("{verb}: {} item(s)", payload.len());
                 let painter = ctx.layer_painter(egui::LayerId::new(
@@ -5546,7 +5742,7 @@ impl eframe::App for FileManagerApp {
                                 menu.sources.len()
                             ))
                             .size(11.0)
-                            .color(TEXT_SECONDARY),
+                            .color(pal.text_secondary),
                         );
                         ui.separator();
                         if !same_dir {
@@ -5638,6 +5834,7 @@ mod tests {
             88.0,
             360.0,
             180.0,
+            ThemeMode::Light,
             &win,
             &sorts,
             &views,
@@ -5651,6 +5848,9 @@ mod tests {
         assert_eq!(loaded.pinned_height, 88.0);
         assert_eq!(loaded.name_col_width, 360.0);
         assert_eq!(loaded.thumb_size, 180.0);
+        assert_eq!(loaded.theme, ThemeMode::Light);
+        assert_eq!(ThemeMode::Light.toggled(), ThemeMode::Dark);
+        assert_eq!(ThemeMode::Dark.toggled(), ThemeMode::Light);
         assert_eq!(
             loaded.path_views.get(&dir_a).copied(),
             Some(ActiveViewMode::Thumbnails)
