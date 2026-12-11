@@ -13,6 +13,7 @@ It opens folders faster than you can regret opening `node_modules`.
 - **Arrow keys**: `Left` = parent, `Right` = enter subfolder, `Up`/`Down` = move, `Enter` = open.
 - **Search**: Just type to filter current folder; `Ctrl+F` to fuzzy-search subfolders.
 - **Drives & Tabs**: Single-line drive usage, locked pinned tabs, tab fuzzy search, remembered layout & per-folder sort.
+- **Dark & Light themes**: Toggle between Dark and Light mode from the bottom bar (saved across sessions).
 - **Safe delete**: `Del` sends to Windows Recycle Bin.
 
 ## Install
