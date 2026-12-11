@@ -5648,10 +5648,11 @@ impl eframe::App for FileManagerApp {
             }
         }
 
-        // Handoff to native Windows OLE drag-and-drop when cursor leaves window
+        // Handoff to native Windows OLE drag-and-drop when cursor leaves window or focus switches (e.g., Alt+Tab)
         if self.drag_payload.is_some() {
             ctx.request_repaint();
-            if let Some((hwnd_raw, ui_tid)) = fs_ops::external_drag_handoff_target() {
+            let focused = ctx.input(|i| i.focused);
+            if let Some((hwnd_raw, ui_tid)) = fs_ops::external_drag_handoff_target(focused) {
                 let paths = self.drag_payload.take().unwrap_or_default();
                 let ctx_rep = ctx.clone();
                 fs_ops::start_external_file_drag(paths, hwnd_raw, ui_tid, move || {

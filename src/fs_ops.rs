@@ -2098,36 +2098,68 @@ pub fn launch_downloaded_update(downloaded: &Path) -> Result<(), String> {
 
 static EXTERNAL_DRAG_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static LAST_UI_HWND: std::sync::atomic::AtomicIsize =
+    std::sync::atomic::AtomicIsize::new(0);
 
-pub fn external_drag_handoff_target() -> Option<(isize, u32)> {
+pub fn external_drag_handoff_target(focused: bool) -> Option<(isize, u32)> {
     #[cfg(windows)]
     {
         use std::sync::atomic::Ordering;
-        use windows::Win32::Foundation::{POINT, RECT};
+        use windows::Win32::Foundation::{HWND, POINT, RECT};
         use windows::Win32::Graphics::Gdi::ClientToScreen;
         use windows::Win32::System::Threading::GetCurrentThreadId;
         use windows::Win32::UI::Input::KeyboardAndMouse::{
-            GetAsyncKeyState, GetCapture, VK_LBUTTON,
+            GetActiveWindow, GetAsyncKeyState, GetCapture, VK_LBUTTON,
         };
         use windows::Win32::UI::WindowsAndMessaging::{
-            GetClientRect, GetCursorPos, GetWindowThreadProcessId,
+            GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId,
         };
 
         if EXTERNAL_DRAG_ACTIVE.load(Ordering::SeqCst) {
             return None;
         }
+        let ui_tid = unsafe { GetCurrentThreadId() };
+        let cap_hwnd = unsafe { GetCapture() };
+        let active_hwnd = unsafe { GetActiveWindow() };
+        let fg_hwnd = unsafe { GetForegroundWindow() };
+
+        let same_thread = |h: HWND| {
+            !h.0.is_null() && unsafe { GetWindowThreadProcessId(h, None) } == ui_tid
+        };
+        let hwnd = if same_thread(cap_hwnd) {
+            LAST_UI_HWND.store(cap_hwnd.0 as isize, Ordering::Relaxed);
+            cap_hwnd
+        } else if same_thread(active_hwnd) {
+            LAST_UI_HWND.store(active_hwnd.0 as isize, Ordering::Relaxed);
+            active_hwnd
+        } else if same_thread(fg_hwnd) {
+            LAST_UI_HWND.store(fg_hwnd.0 as isize, Ordering::Relaxed);
+            fg_hwnd
+        } else {
+            let cached = LAST_UI_HWND.load(Ordering::Relaxed);
+            if cached == 0 {
+                return None;
+            }
+            HWND(cached as *mut core::ffi::c_void)
+        };
+
         let lbutton_down =
             unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 };
         if !lbutton_down {
             return None;
         }
-        let hwnd = unsafe { GetCapture() };
-        if hwnd.0.is_null() {
-            return None;
+
+        // Handoff when focus leaves our window (e.g., Alt+Tab while dragging)
+        let fg_tid = if !fg_hwnd.0.is_null() {
+            unsafe { GetWindowThreadProcessId(fg_hwnd, None) }
+        } else {
+            0
+        };
+        if !focused || (fg_tid != 0 && fg_tid != ui_tid) {
+            return Some((hwnd.0 as isize, ui_tid));
         }
-        let ui_tid = unsafe { GetCurrentThreadId() };
-        let hwnd_tid = unsafe { GetWindowThreadProcessId(hwnd, None) };
-        if hwnd_tid != ui_tid {
+
+        if cap_hwnd != hwnd {
             return None;
         }
         let mut pt = POINT::default();
@@ -2156,6 +2188,7 @@ pub fn external_drag_handoff_target() -> Option<(isize, u32)> {
     }
     #[cfg(not(windows))]
     {
+        let _ = focused;
         None
     }
 }
@@ -2184,7 +2217,9 @@ pub fn start_external_file_drag(
             BHID_DataObject, ILFree, SHCreateShellItemArrayFromIDLists, SHDoDragDrop,
             SHParseDisplayName,
         };
-        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_LBUTTONUP};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetWindowThreadProcessId, PostMessageW, WM_LBUTTONUP,
+        };
 
         if paths.is_empty() {
             return;
@@ -2240,8 +2275,20 @@ pub fn start_external_file_drag(
                             )
                         } {
                             let drag_tid = unsafe { GetCurrentThreadId() };
-                            let attached = if drag_tid != ui_tid {
+                            let attached_ui = if drag_tid != ui_tid {
                                 unsafe { AttachThreadInput(drag_tid, ui_tid, true) }.as_bool()
+                            } else {
+                                false
+                            };
+                            let fg_hwnd = unsafe { GetForegroundWindow() };
+                            let fg_tid = if !fg_hwnd.0.is_null() {
+                                unsafe { GetWindowThreadProcessId(fg_hwnd, None) }
+                            } else {
+                                0
+                            };
+                            let attached_fg = if fg_tid != 0 && fg_tid != drag_tid && fg_tid != ui_tid
+                            {
+                                unsafe { AttachThreadInput(drag_tid, fg_tid, true) }.as_bool()
                             } else {
                                 false
                             };
@@ -2255,7 +2302,10 @@ pub fn start_external_file_drag(
                                 )
                             };
 
-                            if attached {
+                            if attached_fg {
+                                let _ = unsafe { AttachThreadInput(drag_tid, fg_tid, false) };
+                            }
+                            if attached_ui {
                                 let _ = unsafe { AttachThreadInput(drag_tid, ui_tid, false) };
                             }
 
