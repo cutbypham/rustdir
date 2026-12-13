@@ -6231,6 +6231,24 @@ impl eframe::App for FileManagerApp {
 
                 let mut gate_rects: Vec<egui::Rect> = Vec::new();
                 let mut div_xs: Vec<f32> = Vec::new();
+                if left_pad > 0.0 {
+                    let max_r = ui.max_rect();
+                    let margin_rect = egui::Rect::from_min_max(
+                        max_r.min,
+                        egui::pos2(
+                            (max_r.left() + left_pad + sp * 0.5).min(max_r.right()),
+                            max_r.bottom(),
+                        ),
+                    );
+                    ui.painter().rect_filled(margin_rect, 0.0, pal.bg_tabs);
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(margin_rect.right(), margin_rect.top()),
+                            egui::pos2(margin_rect.right(), margin_rect.bottom()),
+                        ],
+                        egui::Stroke::new(1.0, pal.outline_subtle),
+                    );
+                }
                 ui.horizontal_top(|ui| {
                     if left_pad > 0.0 {
                         ui.add_space(left_pad);
