@@ -936,6 +936,7 @@ pub struct FileManagerApp {
     editing_path: bool,
     path_input: String,
     focus_filter: bool,
+    focus_path: bool,
     scroll_to_selected: bool,
 
     clipboard: Option<FileClipboard>,
@@ -1131,6 +1132,7 @@ impl FileManagerApp {
             editing_path: false,
             path_input: initial_path.to_string_lossy().to_string(),
             focus_filter: false,
+            focus_path: false,
             scroll_to_selected: false,
             clipboard: None,
             modal: None,
@@ -2134,7 +2136,16 @@ impl FileManagerApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context, actions: &mut Vec<PendingAction>) {
-        if self.modal.is_some() || self.editing_path {
+        if self.modal.is_some() {
+            return;
+        }
+        if self.editing_path {
+            ctx.input(|i| {
+                let ctrl = i.modifiers.ctrl || i.modifiers.command;
+                if ctrl && i.key_pressed(egui::Key::L) {
+                    self.focus_path = true;
+                }
+            });
             return;
         }
         let typing_in_text = ctx.egui_wants_keyboard_input();
@@ -2205,6 +2216,7 @@ impl FileManagerApp {
             }
             if ctrl && i.key_pressed(egui::Key::L) {
                 self.editing_path = true;
+                self.focus_path = true;
                 self.path_input = self.tab().current_path.to_string_lossy().to_string();
             }
             if ctrl && i.key_pressed(egui::Key::H) {
@@ -3882,22 +3894,32 @@ impl FileManagerApp {
 
                 if self.editing_path {
                     ui.horizontal(|ui| {
+                        let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut self.path_input)
                                 .desired_width(ui.available_width() - 45.0),
                         );
-                        resp.request_focus();
-                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            actions.push(PendingAction::Navigate(PathBuf::from(
-                                self.path_input.trim(),
+                        if self.focus_path {
+                            resp.request_focus();
+                            let char_len = self.path_input.chars().count();
+                            let mut state = egui::TextEdit::load_state(ui.ctx(), resp.id)
+                                .unwrap_or_default();
+                            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                                egui::text::CCursor::new(0),
+                                egui::text::CCursor::new(char_len),
                             )));
+                            egui::TextEdit::store_state(ui.ctx(), resp.id, state);
+                            self.focus_path = false;
+                        }
+                        if (resp.has_focus() || resp.lost_focus()) && enter_pressed {
+                            let target = self.path_input.trim().trim_matches('"');
+                            actions.push(PendingAction::Navigate(PathBuf::from(target)));
                         } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                             self.editing_path = false;
                         }
                         if ui.button("Go").clicked() {
-                            actions.push(PendingAction::Navigate(PathBuf::from(
-                                self.path_input.trim(),
-                            )));
+                            let target = self.path_input.trim().trim_matches('"');
+                            actions.push(PendingAction::Navigate(PathBuf::from(target)));
                         }
                     });
                 }
