@@ -3040,15 +3040,6 @@ impl FileManagerApp {
                 })
                 .response;
 
-            if is_active {
-                let r = frame_resp.rect;
-                let pill = egui::Rect::from_min_max(
-                    egui::pos2(r.left() + 1.5, r.top() + 4.0),
-                    egui::pos2(r.left() + 4.5, r.bottom() - 4.0),
-                );
-                ui.painter().rect_filled(pill, 1.5, pal.accent_blue);
-            }
-
             let tab_resp = ui.interact(frame_resp.rect, tab_id, egui::Sense::click_and_drag());
             if drag_payload_ref.is_none()
                 && tab_resp.drag_started_by(egui::PointerButton::Primary)
