@@ -6223,11 +6223,18 @@ impl eframe::App for FileManagerApp {
                     .collect();
 
                 let actual_left_w = calc_left_w(this_pc_collapsed, &ancestor_collapsed, exp_w);
-                let details_w = (panel_w - actual_left_w - 1.0 - 2.0 * sp - 4.0).max(260.0);
+                let target_left_w = (panel_w * 0.26).min(left_budget);
+                let left_pad = (target_left_w - actual_left_w).max(0.0);
+                let left_pad_cost = if left_pad > 0.0 { left_pad + sp } else { 0.0 };
+                let details_w =
+                    (panel_w - left_pad_cost - actual_left_w - 1.0 - 2.0 * sp - 4.0).max(260.0);
 
                 let mut gate_rects: Vec<egui::Rect> = Vec::new();
                 let mut div_xs: Vec<f32> = Vec::new();
                 ui.horizontal_top(|ui| {
+                    if left_pad > 0.0 {
+                        ui.add_space(left_pad);
+                    }
                     self.show_this_pc_column(
                         ui,
                         this_pc_w,
