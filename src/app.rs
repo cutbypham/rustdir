@@ -4597,19 +4597,19 @@ impl FileManagerApp {
                                             let scale = (tile_rect.width() / tex_sz.x)
                                                 .max(tile_rect.height() / tex_sz.y);
                                             let draw_sz = tex_sz * scale;
-                                            let img_rect = egui::Rect::from_center_size(
-                                                tile_rect.center(),
-                                                draw_sz,
+                                            let frac_x = (tile_rect.width() / draw_sz.x).min(1.0);
+                                            let frac_y = (tile_rect.height() / draw_sz.y).min(1.0);
+                                            let uv_rect = egui::Rect::from_min_max(
+                                                egui::pos2(0.5 - frac_x * 0.5, 0.5 - frac_y * 0.5),
+                                                egui::pos2(0.5 + frac_x * 0.5, 0.5 + frac_y * 0.5),
                                             );
-                                            let clipped_p = p.with_clip_rect(tile_rect);
-                                            clipped_p.image(
-                                                tex.id(),
-                                                img_rect,
-                                                egui::Rect::from_min_max(
-                                                    egui::pos2(0.0, 0.0),
-                                                    egui::pos2(1.0, 1.0),
-                                                ),
-                                                egui::Color32::WHITE,
+                                            p.add(
+                                                egui::epaint::RectShape::filled(
+                                                    tile_rect,
+                                                    6.0,
+                                                    egui::Color32::WHITE,
+                                                )
+                                                .with_texture(tex.id(), uv_rect),
                                             );
                                             let mut name_job = highlighted_name_job(
                                                 "",
@@ -4638,13 +4638,19 @@ impl FileManagerApp {
                                             } else {
                                                 165
                                             };
-                                            clipped_p.rect_filled(
+                                            p.rect_filled(
                                                 cap_rect,
-                                                0.0,
+                                                egui::CornerRadius {
+                                                    nw: 0,
+                                                    ne: 0,
+                                                    sw: 6,
+                                                    se: 6,
+                                                },
                                                 egui::Color32::from_rgba_unmultiplied(
                                                     18, 20, 24, cap_alpha,
                                                 ),
                                             );
+                                            let clipped_p = p.with_clip_rect(cap_rect);
                                             clipped_p.galley(
                                                 egui::pos2(
                                                     cap_rect.left() + 6.0,
