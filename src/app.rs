@@ -6223,36 +6223,11 @@ impl eframe::App for FileManagerApp {
                     .collect();
 
                 let actual_left_w = calc_left_w(this_pc_collapsed, &ancestor_collapsed, exp_w);
-                let target_left_w = (panel_w * 0.26).min(left_budget);
-                let left_pad = (target_left_w - actual_left_w).max(0.0);
-                let left_pad_cost = if left_pad > 0.0 { left_pad + sp } else { 0.0 };
-                let details_w =
-                    (panel_w - left_pad_cost - actual_left_w - 1.0 - 2.0 * sp - 4.0).max(260.0);
+                let details_w = (panel_w - actual_left_w - 1.0 - 2.0 * sp - 4.0).max(260.0);
 
                 let mut gate_rects: Vec<egui::Rect> = Vec::new();
                 let mut div_xs: Vec<f32> = Vec::new();
-                if left_pad > 0.0 {
-                    let max_r = ui.max_rect();
-                    let margin_rect = egui::Rect::from_min_max(
-                        max_r.min,
-                        egui::pos2(
-                            (max_r.left() + left_pad + sp * 0.5).min(max_r.right()),
-                            max_r.bottom(),
-                        ),
-                    );
-                    ui.painter().rect_filled(margin_rect, 0.0, pal.bg_tabs);
-                    ui.painter().line_segment(
-                        [
-                            egui::pos2(margin_rect.right(), margin_rect.top()),
-                            egui::pos2(margin_rect.right(), margin_rect.bottom()),
-                        ],
-                        egui::Stroke::new(1.0, pal.outline_subtle),
-                    );
-                }
                 ui.horizontal_top(|ui| {
-                    if left_pad > 0.0 {
-                        ui.add_space(left_pad);
-                    }
                     self.show_this_pc_column(
                         ui,
                         this_pc_w,
