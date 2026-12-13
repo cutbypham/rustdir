@@ -1822,8 +1822,15 @@ pub fn invoke_shell_verb(_path: &Path, _verb_name: &str) {}
 
 #[cfg(windows)]
 pub fn open_in_explorer(path: &Path) {
-    let arg = format!("/select,{}", path.display());
-    let _ = std::process::Command::new("explorer").arg(arg).spawn();
+    use std::os::windows::process::CommandExt;
+    if path.is_dir() {
+        let _ = std::process::Command::new("explorer").arg(path).spawn();
+    } else {
+        // Explorer expects /select,"<path>" rather than "/select,<path>" when the path has spaces.
+        let mut cmd = std::process::Command::new("explorer");
+        cmd.raw_arg(format!("/select,\"{}\"", path.display()));
+        let _ = cmd.spawn();
+    }
 }
 
 #[cfg(not(windows))]

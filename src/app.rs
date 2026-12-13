@@ -229,7 +229,14 @@ enum ActiveModal {
         archive: PathBuf,
         pos: Option<egui::Pos2>,
     },
+    MediaInfo(MediaInfoState),
     Shortcuts,
+}
+
+#[derive(Debug, Clone)]
+struct MediaInfoState {
+    file_name: String,
+    sections: Arc<Mutex<Option<Vec<(String, Vec<(String, String)>)>>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -282,6 +289,7 @@ enum PendingAction {
     ShellVerb(PathBuf, &'static str),
     OpenInExplorer(PathBuf),
     OpenInTerminal(PathBuf),
+    ShowMediaInfo(PathBuf),
     CompressToZip(Vec<PathBuf>, Option<PathBuf>),
     CreateShortcuts(Vec<PathBuf>, PathBuf),
     ExtractArchive {
@@ -857,6 +865,255 @@ fn load_thumbnail_image(path: &Path) -> Option<image::DynamicImage> {
         }
     }
     extract_still_thumbnail(path)
+}
+
+fn format_duration_secs(secs: f64) -> String {
+    if !secs.is_finite() || secs < 0.0 {
+        return String::new();
+    }
+    let total_ms = (secs * 1000.0).round() as u64;
+    let ms = total_ms % 1000;
+    let total_s = total_ms / 1000;
+    let s = total_s % 60;
+    let m = (total_s / 60) % 60;
+    let h = total_s / 3600;
+    if h > 0 {
+        format!("{h:02}:{m:02}:{s:02}.{ms:03}")
+    } else {
+        format!("{m:02}:{s:02}.{ms:03}")
+    }
+}
+
+fn format_bitrate(bps_str: &str) -> Option<String> {
+    let bps: f64 = bps_str.trim().parse().ok()?;
+    if bps <= 0.0 {
+        return None;
+    }
+    if bps >= 1_000_000.0 {
+        Some(format!("{:.2} Mbps", bps / 1_000_000.0))
+    } else {
+        Some(format!("{:.0} kbps", bps / 1_000.0))
+    }
+}
+
+fn format_fps(rate_str: &str) -> Option<String> {
+    let (num_s, den_s) = rate_str.trim().split_once('/')?;
+    let num: f64 = num_s.parse().ok()?;
+    let den: f64 = den_s.parse().ok()?;
+    if den <= 0.0 || num <= 0.0 {
+        return None;
+    }
+    let fps = num / den;
+    if (fps - fps.round()).abs() < 0.01 {
+        Some(format!("{:.0} fps", fps.round()))
+    } else {
+        Some(format!("{fps:.3} fps"))
+    }
+}
+
+fn parse_ffprobe_sections(stdout: &str, ext: &str) -> Vec<(String, Vec<(String, String)>)> {
+    #[derive(Default)]
+    struct Block {
+        kind: String,
+        kv: HashMap<String, String>,
+    }
+
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut cur: Option<Block> = None;
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if line == "[FORMAT]" || line == "[STREAM]" {
+            cur = Some(Block {
+                kind: line.to_string(),
+                kv: HashMap::new(),
+            });
+        } else if line == "[/FORMAT]" || line == "[/STREAM]" {
+            if let Some(b) = cur.take() {
+                blocks.push(b);
+            }
+        } else if let Some(b) = cur.as_mut()
+            && let Some((k, v)) = line.split_once('=')
+        {
+            let val = v.trim();
+            if !val.is_empty() && val != "N/A" {
+                b.kv.insert(k.trim().to_string(), val.to_string());
+            }
+        }
+    }
+
+    let mut sections = Vec::new();
+    let is_still_img = is_native_image_ext(ext) || is_ffmpeg_image_ext(ext);
+    let mut vid_idx = 0usize;
+    let mut aud_idx = 0usize;
+
+    for b in &blocks {
+        if b.kind == "[FORMAT]" {
+            let mut rows = Vec::new();
+            if let Some(fmt) = b
+                .kv
+                .get("format_long_name")
+                .or_else(|| b.kv.get("format_name"))
+            {
+                rows.push(("Container".to_string(), fmt.clone()));
+            }
+            if !is_still_img
+                && let Some(dur) = b.kv.get("duration").and_then(|d| d.parse::<f64>().ok())
+            {
+                rows.push(("Duration".to_string(), format_duration_secs(dur)));
+            }
+            if let Some(br) = b.kv.get("bit_rate").and_then(|s| format_bitrate(s)) {
+                rows.push(("Bitrate".to_string(), br));
+            }
+            if !rows.is_empty() {
+                sections.push(("Format".to_string(), rows));
+            }
+        } else if b.kind == "[STREAM]" {
+            let codec_type = b.kv.get("codec_type").map(String::as_str).unwrap_or("");
+            let codec = b
+                .kv
+                .get("codec_long_name")
+                .or_else(|| b.kv.get("codec_name"))
+                .cloned();
+            let mut rows = Vec::new();
+            match codec_type {
+                "video" => {
+                    vid_idx += 1;
+                    if let Some(c) = codec {
+                        rows.push(("Codec".to_string(), c));
+                    }
+                    if let (Some(w), Some(h)) = (b.kv.get("width"), b.kv.get("height")) {
+                        rows.push(("Resolution".to_string(), format!("{w} x {h}")));
+                    }
+                    if !is_still_img
+                        && let Some(fps) = b.kv.get("r_frame_rate").and_then(|s| format_fps(s))
+                    {
+                        rows.push(("Frame rate".to_string(), fps));
+                    }
+                    if let Some(pix) = b.kv.get("pix_fmt") {
+                        rows.push(("Pixel format".to_string(), pix.clone()));
+                    }
+                    if let Some(br) = b.kv.get("bit_rate").and_then(|s| format_bitrate(s)) {
+                        rows.push(("Bitrate".to_string(), br));
+                    }
+                    let title = if is_still_img {
+                        "Image".to_string()
+                    } else if vid_idx > 1 {
+                        format!("Video #{vid_idx}")
+                    } else {
+                        "Video".to_string()
+                    };
+                    if !rows.is_empty() {
+                        sections.push((title, rows));
+                    }
+                }
+                "audio" => {
+                    aud_idx += 1;
+                    if let Some(c) = codec {
+                        rows.push(("Codec".to_string(), c));
+                    }
+                    if let Some(sr) = b.kv.get("sample_rate") {
+                        rows.push(("Sample rate".to_string(), format!("{sr} Hz")));
+                    }
+                    if let Some(ch) = b.kv.get("channels") {
+                        let ch_str = if let Some(layout) = b.kv.get("channel_layout") {
+                            format!("{ch} ({layout})")
+                        } else {
+                            ch.clone()
+                        };
+                        rows.push(("Channels".to_string(), ch_str));
+                    }
+                    if let Some(br) = b.kv.get("bit_rate").and_then(|s| format_bitrate(s)) {
+                        rows.push(("Bitrate".to_string(), br));
+                    }
+                    let title = if aud_idx > 1 {
+                        format!("Audio #{aud_idx}")
+                    } else {
+                        "Audio".to_string()
+                    };
+                    if !rows.is_empty() {
+                        sections.push((title, rows));
+                    }
+                }
+                "subtitle" => {
+                    if let Some(c) = codec {
+                        rows.push(("Codec".to_string(), c));
+                    }
+                    if let Some(lang) = b.kv.get("TAG:language") {
+                        rows.push(("Language".to_string(), lang.clone()));
+                    }
+                    if !rows.is_empty() {
+                        sections.push(("Subtitle".to_string(), rows));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    sections
+}
+
+fn probe_media_info(path: &Path) -> Vec<(String, Vec<(String, String)>)> {
+    let mut sections: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.to_string_lossy().to_string());
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+
+    let mut file_rows = vec![
+        ("Name".to_string(), name),
+        ("Path".to_string(), path.to_string_lossy().to_string()),
+    ];
+    if !ext.is_empty() {
+        file_rows.push(("Type".to_string(), ext.to_uppercase()));
+    }
+    if let Ok(meta) = std::fs::metadata(path) {
+        file_rows.push((
+            "Size".to_string(),
+            format!("{} ({} bytes)", fs_ops::format_size(meta.len()), meta.len()),
+        ));
+        if let Ok(mod_t) = meta.modified() {
+            let dt: chrono::DateTime<chrono::Local> = mod_t.into();
+            file_rows.push(("Modified".to_string(), dt.format("%Y-%m-%d %H:%M:%S").to_string()));
+        }
+    }
+    sections.push(("File".to_string(), file_rows));
+
+    let mut cmd = std::process::Command::new("ffprobe");
+    cmd.args(["-v", "error", "-show_format", "-show_streams", "-of", "default"])
+        .arg(path);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let probed = cmd
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| parse_ffprobe_sections(&String::from_utf8_lossy(&o.stdout), &ext))
+        .unwrap_or_default();
+
+    let has_resolution = probed
+        .iter()
+        .any(|(_, rows)| rows.iter().any(|(k, _)| k == "Resolution"));
+    sections.extend(probed);
+
+    if !has_resolution
+        && (is_native_image_ext(&ext) || is_ffmpeg_image_ext(&ext))
+        && let Ok((w, h)) = image::image_dimensions(path)
+    {
+        sections.push((
+            "Image".to_string(),
+            vec![("Resolution".to_string(), format!("{w} x {h}"))],
+        ));
+    }
+    sections
 }
 
 struct WorkStack<T> {
@@ -2047,6 +2304,26 @@ impl FileManagerApp {
             PendingAction::OpenInTerminal(p) => {
                 fs_ops::open_in_terminal(&p);
             }
+            PendingAction::ShowMediaInfo(p) => {
+                let file_name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| p.to_string_lossy().to_string());
+                let sections = Arc::new(Mutex::new(None));
+                let sections_bg = Arc::clone(&sections);
+                let ctx_rep = ctx.clone();
+                std::thread::spawn(move || {
+                    let info = probe_media_info(&p);
+                    if let Ok(mut guard) = sections_bg.lock() {
+                        *guard = Some(info);
+                    }
+                    ctx_rep.request_repaint();
+                });
+                self.modal = Some(ActiveModal::MediaInfo(MediaInfoState {
+                    file_name,
+                    sections,
+                }));
+            }
             PendingAction::CompressToZip(sources, dest_dir) => {
                 let (tx, rx) = mpsc::channel();
                 let (ptx, prx) = mpsc::channel();
@@ -2222,6 +2499,14 @@ impl FileManagerApp {
             if ctrl && i.key_pressed(egui::Key::H) {
                 self.show_hidden = !self.show_hidden;
                 actions.push(PendingAction::Refresh);
+            }
+            if ctrl && i.key_pressed(egui::Key::I) {
+                if self.tab().selected.len() == 1
+                    && let Some(p) = self.tab().selected.iter().next().cloned()
+                    && !p.is_dir()
+                {
+                    actions.push(PendingAction::ShowMediaInfo(p));
+                }
             }
             if ctrl && i.modifiers.shift && i.key_pressed(egui::Key::N) {
                 actions.push(PendingAction::StartNewFolder);
@@ -3702,6 +3987,10 @@ impl FileManagerApp {
             actions.push(PendingAction::CopyPath(entry.path.clone()));
             ui.close();
         }
+        if !entry.is_dir && ui.button("Media Info (Ctrl+I)").clicked() {
+            actions.push(PendingAction::ShowMediaInfo(entry.path.clone()));
+            ui.close();
+        }
         ui.separator();
         if ui.button("Compress to ZIP").clicked() {
             actions.push(PendingAction::CompressToZip(targets.clone(), None));
@@ -5102,6 +5391,103 @@ impl FileManagerApp {
                     self.start_extract(ctx, archive.clone(), into_subfolder, None);
                 }
             }
+            ActiveModal::MediaInfo(state) => {
+                let close_shortcut = ctx.input(|i| {
+                    let ctrl = i.modifiers.ctrl || i.modifiers.command;
+                    i.key_pressed(egui::Key::Escape) || (ctrl && i.key_pressed(egui::Key::I))
+                });
+                if close_shortcut {
+                    keep_open = false;
+                }
+                let sections_opt = state.sections.lock().ok().and_then(|g| g.clone());
+                let win_resp = egui::Window::new(format!("Media Info — {}", state.file_name))
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        ui.set_min_width(420.0);
+                        ui.set_max_width(540.0);
+                        match &sections_opt {
+                            None => {
+                                ui.add_space(8.0);
+                                ui.label("Loading media info...");
+                                ui.add_space(8.0);
+                            }
+                            Some(sections) => {
+                                egui::ScrollArea::vertical()
+                                    .animated(false)
+                                    .max_height(420.0)
+                                    .show(ui, |ui| {
+                                        egui::Grid::new("media_info_grid")
+                                            .num_columns(2)
+                                            .spacing([16.0, 4.0])
+                                            .show(ui, |ui| {
+                                                for (idx, (title, rows)) in
+                                                    sections.iter().enumerate()
+                                                {
+                                                    if idx > 0 {
+                                                        ui.add_space(6.0);
+                                                        ui.end_row();
+                                                    }
+                                                    ui.label(
+                                                        egui::RichText::new(title)
+                                                            .size(12.5)
+                                                            .strong()
+                                                            .color(self.palette().accent_blue),
+                                                    );
+                                                    ui.end_row();
+                                                    for (k, v) in rows {
+                                                        ui.label(
+                                                            egui::RichText::new(k)
+                                                                .size(11.5)
+                                                                .strong()
+                                                                .color(self.palette().text_primary),
+                                                        );
+                                                        ui.label(
+                                                            egui::RichText::new(v)
+                                                                .size(11.5)
+                                                                .color(
+                                                                    self.palette().text_secondary,
+                                                                ),
+                                                        );
+                                                        ui.end_row();
+                                                    }
+                                                }
+                                            });
+                                    });
+                            }
+                        }
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if let Some(sections) = &sections_opt
+                                && ui.button("Copy All").clicked()
+                            {
+                                let mut out = String::new();
+                                for (idx, (title, rows)) in sections.iter().enumerate() {
+                                    if idx > 0 {
+                                        out.push('\n');
+                                    }
+                                    out.push_str(&format!("[{title}]\n"));
+                                    for (k, v) in rows {
+                                        out.push_str(&format!("{k}: {v}\n"));
+                                    }
+                                }
+                                ctx.copy_text(out);
+                            }
+                            if ui.button("Close (Esc)").clicked() {
+                                keep_open = false;
+                            }
+                        });
+                    });
+                if let Some(r) = win_resp
+                    && ctx.input(|i| i.pointer.any_click())
+                    && !r.response.rect.contains(
+                        ctx.input(|i| i.pointer.interact_pos().unwrap_or_default()),
+                    )
+                {
+                    keep_open = false;
+                }
+            }
             ActiveModal::Shortcuts => {
                 let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
                 if esc {
@@ -5143,6 +5529,7 @@ impl FileManagerApp {
                                     ("Ctrl+C / Ctrl+X / Ctrl+V", "Copy / Cut / Paste"),
                                     ("Ctrl+A", "Select all"),
                                     ("F2", "Rename"),
+                                    ("Ctrl+I", "Show media info"),
                                     ("Ctrl+Shift+N", "New folder"),
                                     ("Del", "Move to Recycle Bin"),
                                     ("Ctrl+Z", "Undo last trash, move, rename, or extract"),
@@ -6304,5 +6691,41 @@ mod tests {
         assert!(load_thumbnail_image(&misnamed_png).is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parse_ffprobe_sections() {
+        let sample = "\
+[FORMAT]
+format_long_name=QuickTime / MOV
+duration=65.500000
+bit_rate=2500000
+[/FORMAT]
+[STREAM]
+codec_type=video
+codec_long_name=H.264 / AVC
+width=1920
+height=1080
+r_frame_rate=30000/1001
+pix_fmt=yuv420p
+[/STREAM]
+[STREAM]
+codec_type=audio
+codec_name=aac
+sample_rate=48000
+channels=2
+channel_layout=stereo
+bit_rate=192000
+[/STREAM]
+";
+        let secs = parse_ffprobe_sections(sample, "mp4");
+        assert_eq!(secs.len(), 3);
+        assert_eq!(secs[0].0, "Format");
+        assert!(secs[0].1.iter().any(|(k, v)| k == "Duration" && v == "01:05.500"));
+        assert!(secs[0].1.iter().any(|(k, v)| k == "Bitrate" && v == "2.50 Mbps"));
+        assert_eq!(secs[1].0, "Video");
+        assert!(secs[1].1.iter().any(|(k, v)| k == "Resolution" && v == "1920 x 1080"));
+        assert_eq!(secs[2].0, "Audio");
+        assert!(secs[2].1.iter().any(|(k, v)| k == "Channels" && v == "2 (stereo)"));
     }
 }
