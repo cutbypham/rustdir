@@ -5394,19 +5394,21 @@ impl FileManagerApp {
             ActiveModal::MediaInfo(state) => {
                 let close_shortcut = ctx.input(|i| {
                     let ctrl = i.modifiers.ctrl || i.modifiers.command;
-                    i.key_pressed(egui::Key::Escape) || (ctrl && i.key_pressed(egui::Key::I))
+                    i.key_pressed(egui::Key::Escape)
+                        || (!ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::Q))
+                        || (ctrl && i.key_pressed(egui::Key::I))
                 });
                 if close_shortcut {
                     keep_open = false;
                 }
                 let sections_opt = state.sections.lock().ok().and_then(|g| g.clone());
+                let max_scroll_h = (ctx.content_rect().height() * 0.72).clamp(320.0, 560.0);
                 let win_resp = egui::Window::new(format!("Media Info — {}", state.file_name))
                     .collapsible(false)
                     .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                     .show(ctx, |ui| {
-                        ui.set_min_width(420.0);
-                        ui.set_max_width(540.0);
+                        ui.set_width(540.0);
                         match &sections_opt {
                             None => {
                                 ui.add_space(8.0);
@@ -5416,7 +5418,8 @@ impl FileManagerApp {
                             Some(sections) => {
                                 egui::ScrollArea::vertical()
                                     .animated(false)
-                                    .max_height(420.0)
+                                    .auto_shrink([false, true])
+                                    .max_height(max_scroll_h)
                                     .show(ui, |ui| {
                                         egui::Grid::new("media_info_grid")
                                             .num_columns(2)
@@ -5443,12 +5446,16 @@ impl FileManagerApp {
                                                                 .strong()
                                                                 .color(self.palette().text_primary),
                                                         );
-                                                        ui.label(
-                                                            egui::RichText::new(v)
-                                                                .size(11.5)
-                                                                .color(
-                                                                    self.palette().text_secondary,
-                                                                ),
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(v)
+                                                                    .size(11.5)
+                                                                    .color(
+                                                                        self.palette()
+                                                                            .text_secondary,
+                                                                    ),
+                                                            )
+                                                            .wrap(),
                                                         );
                                                         ui.end_row();
                                                     }
@@ -5489,7 +5496,10 @@ impl FileManagerApp {
                 }
             }
             ActiveModal::Shortcuts => {
-                let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+                let esc = ctx.input(|i| {
+                    i.key_pressed(egui::Key::Escape)
+                        || (!i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::Q))
+                });
                 if esc {
                     keep_open = false;
                 }
