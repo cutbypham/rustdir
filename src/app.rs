@@ -2942,24 +2942,17 @@ impl FileManagerApp {
             let is_hovered = ui.ctx().read_response(tab_id).is_some_and(|r| r.hovered());
 
             let bg = if is_dragging || is_active {
-                pal.bg_hover
+                pal.selected_bg
             } else if is_hovered {
                 pal.bg_tab_hover
             } else {
                 egui::Color32::TRANSPARENT
             };
 
-            let stroke = if is_dragging {
+            let stroke = if is_dragging || is_active {
                 egui::Stroke::new(1.5, pal.accent_blue)
             } else if tab.pinned {
-                egui::Stroke::new(
-                    1.0,
-                    if is_active {
-                        pal.accent_blue
-                    } else {
-                        pal.outline_subtle
-                    },
-                )
+                egui::Stroke::new(1.0, pal.outline_subtle)
             } else {
                 egui::Stroke::NONE
             };
@@ -2973,7 +2966,7 @@ impl FileManagerApp {
                     ui.set_width(ui.available_width());
                     if tab.pinned {
                         let base_color = if is_active {
-                            pal.text_primary
+                            pal.selected_fg
                         } else {
                             pal.text_tab_inactive
                         };
@@ -2995,7 +2988,7 @@ impl FileManagerApp {
                     } else {
                         ui.horizontal(|ui| {
                             let base_color = if is_active {
-                                pal.text_primary
+                                pal.selected_fg
                             } else {
                                 pal.text_tab_inactive
                             };
@@ -3046,6 +3039,15 @@ impl FileManagerApp {
                     }
                 })
                 .response;
+
+            if is_active {
+                let r = frame_resp.rect;
+                let pill = egui::Rect::from_min_max(
+                    egui::pos2(r.left() + 1.5, r.top() + 4.0),
+                    egui::pos2(r.left() + 4.5, r.bottom() - 4.0),
+                );
+                ui.painter().rect_filled(pill, 1.5, pal.accent_blue);
+            }
 
             let tab_resp = ui.interact(frame_resp.rect, tab_id, egui::Sense::click_and_drag());
             if drag_payload_ref.is_none()
