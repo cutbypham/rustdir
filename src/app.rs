@@ -832,6 +832,33 @@ fn extract_still_thumbnail(path: &Path) -> Option<image::DynamicImage> {
     run_ffmpeg_thumbnail(path, None)
 }
 
+fn load_thumbnail_image(path: &Path) -> Option<image::DynamicImage> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    if is_video_ext(&ext) {
+        return extract_video_thumbnail(path);
+    }
+    if is_ffmpeg_image_ext(&ext) || is_audio_cover_ext(&ext) {
+        return extract_still_thumbnail(path);
+    }
+    let too_big = std::fs::metadata(path).is_ok_and(|m| m.len() > 30 * 1024 * 1024);
+    if !too_big {
+        if let Ok(img) = image::open(path) {
+            return Some(img.thumbnail(280, 280));
+        }
+        if let Ok(reader) = image::ImageReader::open(path)
+            && let Ok(reader) = reader.with_guessed_format()
+            && let Ok(img) = reader.decode()
+        {
+            return Some(img.thumbnail(280, 280));
+        }
+    }
+    extract_still_thumbnail(path)
+}
+
 struct WorkStack<T> {
     state: Mutex<(VecDeque<T>, bool)>,
     cvar: Condvar,
@@ -927,7 +954,7 @@ pub struct FileManagerApp {
     dir_size_rx: Receiver<(PathBuf, u64)>,
 
     thumb_cache: HashMap<PathBuf, egui::TextureHandle>,
-    thumb_requested: HashSet<PathBuf>,
+    thumb_requested: HashMap<PathBuf, (u64, Option<i64>)>,
     thumb_queue: Arc<WorkStack<PathBuf>>,
     thumb_rx: Receiver<(PathBuf, egui::ColorImage)>,
     egui_ctx: egui::Context,
@@ -1071,24 +1098,7 @@ impl FileManagerApp {
                     let dyn_img = if let Some(img) = cached_img {
                         Some(img)
                     } else {
-                        let ext = path
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .unwrap_or("")
-                            .to_lowercase();
-                        let loaded = if is_video_ext(&ext) {
-                            extract_video_thumbnail(&path)
-                        } else if is_ffmpeg_image_ext(&ext) || is_audio_cover_ext(&ext) {
-                            extract_still_thumbnail(&path)
-                        } else {
-                            let too_big = std::fs::metadata(&path)
-                                .is_ok_and(|m| m.len() > 30 * 1024 * 1024);
-                            if too_big {
-                                None
-                            } else {
-                                image::open(&path).ok().map(|img| img.thumbnail(280, 280))
-                            }
-                        };
+                        let loaded = load_thumbnail_image(&path);
                         if let (Some(img), Some(cp)) = (&loaded, &cache_path) {
                             let _ = img.save(cp);
                         }
@@ -1135,7 +1145,7 @@ impl FileManagerApp {
             dir_size_queue,
             dir_size_rx,
             thumb_cache: HashMap::new(),
-            thumb_requested: HashSet::new(),
+            thumb_requested: HashMap::new(),
             thumb_queue,
             thumb_rx,
             egui_ctx: cc.egui_ctx.clone(),
@@ -1606,6 +1616,8 @@ impl FileManagerApp {
         self.dir_size_queue.clear();
         self.folder_sizes.clear();
         self.folder_size_requested.clear();
+        self.thumb_queue.clear();
+        self.thumb_requested.clear();
         self.reload_active_tab();
     }
 
@@ -4255,11 +4267,15 @@ impl FileManagerApp {
 
                                         let is_thumb_media =
                                             !entry.is_dir && is_thumbnail_ext(&entry.extension);
-                                        if is_thumb_media
-                                            && !self.thumb_cache.contains_key(&entry.path)
-                                            && self.thumb_requested.insert(entry.path.clone())
-                                        {
-                                            new_thumbs.push(entry.path.clone());
+                                        if is_thumb_media {
+                                            let sig = (
+                                                entry.size,
+                                                entry.modified.map(|m| m.timestamp_millis()),
+                                            );
+                                            if self.thumb_requested.get(&entry.path) != Some(&sig) {
+                                                self.thumb_requested.insert(entry.path.clone(), sig);
+                                                new_thumbs.push(entry.path.clone());
+                                            }
                                         }
 
                                         let p = ui.painter();
@@ -6246,5 +6262,25 @@ mod tests {
         assert_eq!(chrome_tab_target_index(&tabs, 4), None);
         // Ctrl+9 always jumps to the last tab
         assert_eq!(chrome_tab_target_index(&tabs, 9), Some(2));
+    }
+
+    #[test]
+    fn test_load_thumbnail_image_format_fallback() {
+        let dir = std::env::temp_dir().join(format!("rustdir_thumb_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let img = image::DynamicImage::new_rgb8(16, 16);
+
+        let real_png = dir.join("real.png");
+        img.save_with_format(&real_png, image::ImageFormat::Png)
+            .unwrap();
+        assert!(load_thumbnail_image(&real_png).is_some());
+
+        // JPEG bytes saved with a .png extension should still decode via guessed format
+        let misnamed_png = dir.join("misnamed.png");
+        img.save_with_format(&misnamed_png, image::ImageFormat::Jpeg)
+            .unwrap();
+        assert!(load_thumbnail_image(&misnamed_png).is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
