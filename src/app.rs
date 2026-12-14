@@ -840,6 +840,54 @@ fn extract_still_thumbnail(path: &Path) -> Option<image::DynamicImage> {
     run_ffmpeg_thumbnail(path, None)
 }
 
+fn decode_oriented_thumbnail(
+    reader: image::ImageReader<std::io::BufReader<std::fs::File>>,
+) -> Option<image::DynamicImage> {
+    use image::ImageDecoder;
+    let mut decoder = reader.into_decoder().ok()?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let img = image::DynamicImage::from_decoder(decoder).ok()?;
+    let mut thumb = img.thumbnail(280, 280);
+    thumb.apply_orientation(orientation);
+    Some(thumb)
+}
+
+fn oriented_image_dimensions(path: &Path) -> Option<(u32, u32)> {
+    use image::ImageDecoder;
+    use image::metadata::Orientation;
+
+    let (w, h, orientation) = if let Ok(reader) = image::ImageReader::open(path)
+        && let Ok(mut decoder) = reader.into_decoder()
+    {
+        let (w, h) = decoder.dimensions();
+        let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+        (w, h, orientation)
+    } else if let Ok(reader) = image::ImageReader::open(path)
+        && let Ok(reader) = reader.with_guessed_format()
+        && let Ok(mut decoder) = reader.into_decoder()
+    {
+        let (w, h) = decoder.dimensions();
+        let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+        (w, h, orientation)
+    } else {
+        return None;
+    };
+
+    if matches!(
+        orientation,
+        Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH
+    ) {
+        Some((h, w))
+    } else {
+        Some((w, h))
+    }
+}
+
 fn load_thumbnail_image(path: &Path) -> Option<image::DynamicImage> {
     let ext = path
         .extension()
@@ -852,16 +900,18 @@ fn load_thumbnail_image(path: &Path) -> Option<image::DynamicImage> {
     if is_ffmpeg_image_ext(&ext) || is_audio_cover_ext(&ext) {
         return extract_still_thumbnail(path);
     }
-    let too_big = std::fs::metadata(path).is_ok_and(|m| m.len() > 30 * 1024 * 1024);
+    let too_big = std::fs::metadata(path).is_ok_and(|m| m.len() > 50 * 1024 * 1024);
     if !too_big {
-        if let Ok(img) = image::open(path) {
-            return Some(img.thumbnail(280, 280));
+        if let Ok(reader) = image::ImageReader::open(path)
+            && let Some(thumb) = decode_oriented_thumbnail(reader)
+        {
+            return Some(thumb);
         }
         if let Ok(reader) = image::ImageReader::open(path)
             && let Ok(reader) = reader.with_guessed_format()
-            && let Ok(img) = reader.decode()
+            && let Some(thumb) = decode_oriented_thumbnail(reader)
         {
-            return Some(img.thumbnail(280, 280));
+            return Some(thumb);
         }
     }
     extract_still_thumbnail(path)
@@ -982,7 +1032,19 @@ fn parse_ffprobe_sections(stdout: &str, ext: &str) -> Vec<(String, Vec<(String, 
                         rows.push(("Codec".to_string(), c));
                     }
                     if let (Some(w), Some(h)) = (b.kv.get("width"), b.kv.get("height")) {
-                        rows.push(("Resolution".to_string(), format!("{w} x {h}")));
+                        let rotated = b
+                            .kv
+                            .get("TAG:rotate")
+                            .or_else(|| b.kv.get("rotation"))
+                            .is_some_and(|r| {
+                                matches!(r.trim(), "90" | "-90" | "270" | "-270")
+                            });
+                        let res = if rotated {
+                            format!("{h} x {w}")
+                        } else {
+                            format!("{w} x {h}")
+                        };
+                        rows.push(("Resolution".to_string(), res));
                     }
                     if !is_still_img
                         && let Some(fps) = b.kv.get("r_frame_rate").and_then(|s| format_fps(s))
@@ -1104,9 +1166,25 @@ fn probe_media_info(path: &Path) -> Vec<(String, Vec<(String, String)>)> {
         .any(|(_, rows)| rows.iter().any(|(k, _)| k == "Resolution"));
     sections.extend(probed);
 
-    if !has_resolution
-        && (is_native_image_ext(&ext) || is_ffmpeg_image_ext(&ext))
-        && let Ok((w, h)) = image::image_dimensions(path)
+    if is_native_image_ext(&ext) {
+        if let Some((ow, oh)) = oriented_image_dimensions(path) {
+            let res_str = format!("{ow} x {oh}");
+            if let Some(val) = sections
+                .iter_mut()
+                .flat_map(|(_, rows)| rows.iter_mut())
+                .find_map(|(k, v)| (k == "Resolution").then_some(v))
+            {
+                *val = res_str;
+            } else {
+                sections.push((
+                    "Image".to_string(),
+                    vec![("Resolution".to_string(), res_str)],
+                ));
+            }
+        }
+    } else if !has_resolution
+        && is_ffmpeg_image_ext(&ext)
+        && let Some((w, h)) = oriented_image_dimensions(path)
     {
         sections.push((
             "Image".to_string(),
@@ -1332,6 +1410,10 @@ impl FileManagerApp {
                         .map(|d| d.as_secs())
                         .unwrap_or(0);
                     let mut h: u64 = 0xcbf29ce484222325;
+                    for &b in b"v2:" {
+                        h ^= b as u64;
+                        h = h.wrapping_mul(0x100000001b3);
+                    }
                     for &b in p.to_string_lossy().as_bytes() {
                         h ^= b as u64;
                         h = h.wrapping_mul(0x100000001b3);
@@ -6760,5 +6842,69 @@ bit_rate=192000
         assert!(secs[1].1.iter().any(|(k, v)| k == "Resolution" && v == "1920 x 1080"));
         assert_eq!(secs[2].0, "Audio");
         assert!(secs[2].1.iter().any(|(k, v)| k == "Channels" && v == "2 (stereo)"));
+    }
+
+    #[test]
+    fn test_load_thumbnail_image_applies_exif_orientation() {
+        let dir = std::env::temp_dir().join(format!("rustdir_exif_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // 24x12 landscape image: left half red, right half blue
+        let mut raw = image::RgbImage::new(24, 12);
+        for y in 0..12 {
+            for x in 0..24 {
+                let px = if x < 12 {
+                    image::Rgb([240, 20, 20])
+                } else {
+                    image::Rgb([20, 40, 240])
+                };
+                raw.put_pixel(x, y, px);
+            }
+        }
+        let mut encoded = Vec::new();
+        image::DynamicImage::ImageRgb8(raw)
+            .write_to(&mut std::io::Cursor::new(&mut encoded), image::ImageFormat::Jpeg)
+            .unwrap();
+        assert_eq!(&encoded[0..2], &[0xFF, 0xD8]);
+
+        // Minimal EXIF APP1 segment with TIFF little-endian IFD0 Orientation = 8 (Rotate270)
+        let mut tiff_exif: Vec<u8> = Vec::new();
+        tiff_exif.extend_from_slice(b"Exif\0\0");
+        tiff_exif.extend_from_slice(b"II"); // little-endian
+        tiff_exif.extend_from_slice(&42u16.to_le_bytes());
+        tiff_exif.extend_from_slice(&8u32.to_le_bytes()); // offset to IFD0
+        tiff_exif.extend_from_slice(&1u16.to_le_bytes()); // 1 IFD entry
+        tiff_exif.extend_from_slice(&0x0112u16.to_le_bytes()); // Orientation tag
+        tiff_exif.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+        tiff_exif.extend_from_slice(&1u32.to_le_bytes()); // count = 1
+        tiff_exif.extend_from_slice(&8u16.to_le_bytes()); // Rotate270 (90 deg CCW)
+        tiff_exif.extend_from_slice(&0u16.to_le_bytes()); // value padding
+        tiff_exif.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
+
+        let seg_len = (tiff_exif.len() + 2) as u16;
+        let mut with_exif = Vec::with_capacity(encoded.len() + tiff_exif.len() + 4);
+        with_exif.extend_from_slice(&encoded[0..2]);
+        with_exif.extend_from_slice(&[0xFF, 0xE1]);
+        with_exif.extend_from_slice(&seg_len.to_be_bytes());
+        with_exif.extend_from_slice(&tiff_exif);
+        with_exif.extend_from_slice(&encoded[2..]);
+
+        let jpg_path = dir.join("portrait_exif.jpg");
+        std::fs::write(&jpg_path, &with_exif).unwrap();
+
+        assert_eq!(oriented_image_dimensions(&jpg_path), Some((12, 24)));
+
+        let thumb = load_thumbnail_image(&jpg_path).unwrap();
+        assert_eq!(thumb.width(), 140);
+        assert_eq!(thumb.height(), 280);
+
+        let rgb = thumb.to_rgb8();
+        let top_px = rgb.get_pixel(70, 40);
+        let bottom_px = rgb.get_pixel(70, 240);
+        // After 270 deg CW (90 deg CCW), original right-half blue is on top, left-half red is on bottom
+        assert!(top_px[2] > 180 && top_px[0] < 80, "expected blue top pixel, got {top_px:?}");
+        assert!(bottom_px[0] > 180 && bottom_px[2] < 80, "expected red bottom pixel, got {bottom_px:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

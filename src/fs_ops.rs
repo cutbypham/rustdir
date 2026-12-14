@@ -1267,13 +1267,419 @@ pub fn rename_item(path: &Path, new_name: &str) -> Result<PathBuf, String> {
     Ok(target)
 }
 
+#[cfg(windows)]
+mod win_trash {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Component, Path, PathBuf, Prefix};
+    use std::sync::atomic::Ordering;
+
+    use windows::core::{HRESULT, PCWSTR};
+    use windows::Win32::Foundation::{ERROR_CANCELLED, E_ACCESSDENIED, HWND, RPC_E_CHANGED_MODE};
+    use windows::Win32::System::Com::{
+        BIND_OPTS, BIND_OPTS3, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
+        COINIT_DISABLE_OLE1DDE, CoGetObject, CoInitializeEx, CoUninitialize,
+    };
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+    use windows::Win32::UI::Shell::{
+        COPYENGINE_E_ACCESS_DENIED_DEST, COPYENGINE_E_ACCESS_DENIED_SRC, COPYENGINE_E_CANCELLED,
+        COPYENGINE_E_REQUIRES_ELEVATION, COPYENGINE_E_USER_CANCELLED, FOFX_EARLYFAILURE,
+        FOFX_RECYCLEONDELETE, FOFX_SHOWELEVATIONPROMPT, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
+        FOF_NOCONFIRMMKDIR, FOF_WANTNUKEWARNING, IFileOperation, IShellItem,
+        SHCreateItemFromParsingName,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+
+    struct ComInitGuard {
+        should_uninit: bool,
+    }
+
+    impl ComInitGuard {
+        fn new() -> Result<Self, String> {
+            let hr = unsafe {
+                CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+            };
+            if hr.is_ok() {
+                Ok(Self {
+                    should_uninit: true,
+                })
+            } else if hr == RPC_E_CHANGED_MODE {
+                Ok(Self {
+                    should_uninit: false,
+                })
+            } else {
+                Err(format!(
+                    "Failed to initialize COM: {}",
+                    windows::core::Error::from(hr).message()
+                ))
+            }
+        }
+    }
+
+    impl Drop for ComInitGuard {
+        fn drop(&mut self) {
+            if self.should_uninit {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    fn current_ui_hwnd() -> HWND {
+        let ui_tid = unsafe { GetCurrentThreadId() };
+        let same_thread = |h: HWND| {
+            !h.0.is_null() && unsafe { GetWindowThreadProcessId(h, None) } == ui_tid
+        };
+        let active = unsafe { GetActiveWindow() };
+        if same_thread(active) {
+            super::LAST_UI_HWND.store(active.0 as isize, Ordering::Relaxed);
+            return active;
+        }
+        let fg = unsafe { GetForegroundWindow() };
+        if same_thread(fg) {
+            super::LAST_UI_HWND.store(fg.0 as isize, Ordering::Relaxed);
+            return fg;
+        }
+        let cached = super::LAST_UI_HWND.load(Ordering::Relaxed);
+        if cached == 0 {
+            HWND(std::ptr::null_mut())
+        } else {
+            HWND(cached as *mut core::ffi::c_void)
+        }
+    }
+
+    pub(super) fn to_shell_parsing_wide(path: &Path) -> Result<Vec<u16>, String> {
+        if path.as_os_str().is_empty() {
+            return Err("Empty path".to_string());
+        }
+        let target = if path.is_relative() {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        } else {
+            path.to_path_buf()
+        };
+        let normalized = target
+            .parent()
+            .and_then(|parent| {
+                parent.canonicalize().ok().map(|cp| match target.file_name() {
+                    Some(name) => cp.join(name),
+                    None => cp,
+                })
+            })
+            .unwrap_or(target);
+
+        let mut components = normalized.components();
+        let mut out = OsString::new();
+        let mut needs_separator = false;
+        match components.next() {
+            Some(Component::Prefix(prefix)) => match prefix.kind() {
+                Prefix::VerbatimDisk(letter) => out.push(format!("{}:", letter as char)),
+                Prefix::VerbatimUNC(host, share_name) => {
+                    out.push(r"\\");
+                    out.push(host);
+                    out.push(r"\");
+                    out.push(share_name);
+                }
+                _ => out.push(prefix.as_os_str()),
+            },
+            Some(component) => {
+                out.push(component.as_os_str());
+                needs_separator = true;
+            }
+            None => {}
+        }
+        for component in components {
+            match component {
+                Component::RootDir => {
+                    out.push(r"\");
+                    needs_separator = false;
+                }
+                component => {
+                    if needs_separator {
+                        out.push(r"\");
+                    }
+                    out.push(component.as_os_str());
+                    needs_separator = true;
+                }
+            }
+        }
+        Ok(out
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect())
+    }
+
+    pub(super) fn is_cancelled_hresult(hr: HRESULT) -> bool {
+        hr == HRESULT::from_win32(ERROR_CANCELLED.0)
+            || hr == COPYENGINE_E_USER_CANCELLED
+            || hr == COPYENGINE_E_CANCELLED
+    }
+
+    pub(super) fn is_trash_elevation_error(err: &trash::Error, any_target_exists: bool) -> bool {
+        match err {
+            trash::Error::Os { code, .. } => {
+                let hr = HRESULT(*code);
+                matches!(
+                    hr,
+                    COPYENGINE_E_ACCESS_DENIED_SRC
+                        | COPYENGINE_E_ACCESS_DENIED_DEST
+                        | COPYENGINE_E_REQUIRES_ELEVATION
+                        | E_ACCESSDENIED
+                )
+            }
+            trash::Error::CouldNotAccess { .. } | trash::Error::CanonicalizePath { .. } => {
+                any_target_exists
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn clean_trash_error(prefix: &str, err: &trash::Error) -> String {
+        match err {
+            trash::Error::Os { code, description } => {
+                if is_cancelled_hresult(HRESULT(*code)) {
+                    format!("{prefix} cancelled")
+                } else {
+                    let clean = description
+                        .strip_prefix("windows error: ")
+                        .unwrap_or(description);
+                    format!("{prefix}: {clean}")
+                }
+            }
+            trash::Error::TargetedRoot => {
+                format!("{prefix}: cannot recycle a drive root")
+            }
+            trash::Error::CouldNotAccess { target } => {
+                format!("{prefix}: cannot access {target}")
+            }
+            trash::Error::CanonicalizePath { original } => {
+                format!("{prefix}: invalid or inaccessible path '{}'", original.display())
+            }
+            trash::Error::RestoreCollision { path, .. } => {
+                format!("{prefix}: '{}' already exists", path.display())
+            }
+            trash::Error::RestoreTwins { path, .. } => {
+                format!("{prefix}: multiple items share path '{}'", path.display())
+            }
+            trash::Error::ConvertOsString { .. } => {
+                format!("{prefix}: path contains invalid characters")
+            }
+            trash::Error::Unknown { description } => {
+                format!("{prefix}: {description}")
+            }
+        }
+    }
+
+    fn create_elevated_file_operation(
+        hwnd: HWND,
+        cancel_msg: &str,
+        err_prefix: &str,
+    ) -> Result<IFileOperation, String> {
+        let mut bo = BIND_OPTS3::default();
+        bo.Base.Base.cbStruct = std::mem::size_of::<BIND_OPTS3>() as u32;
+        bo.Base.dwClassContext = CLSCTX_LOCAL_SERVER.0;
+        bo.hwnd = hwnd;
+
+        let pfo: IFileOperation = unsafe {
+            CoGetObject(
+                windows::core::w!("Elevation:Administrator!new:{3ad05575-8857-4850-9277-11b85bdb8e09}"),
+                Some(&bo as *const BIND_OPTS3 as *const BIND_OPTS),
+            )
+        }
+        .map_err(|e| {
+            if is_cancelled_hresult(e.code()) {
+                cancel_msg.to_string()
+            } else {
+                format!("{err_prefix}: {}", e.message())
+            }
+        })?;
+
+        if !hwnd.0.is_null() {
+            let _ = unsafe { pfo.SetOwnerWindow(hwnd) };
+        }
+        Ok(pfo)
+    }
+
+    pub(super) fn trash_items_elevated(paths: &[PathBuf]) -> Result<(), String> {
+        let remaining: Vec<&PathBuf> = paths
+            .iter()
+            .filter(|p| p.symlink_metadata().is_ok())
+            .collect();
+        if remaining.is_empty() {
+            return Ok(());
+        }
+
+        let _com = ComInitGuard::new()?;
+        let hwnd = current_ui_hwnd();
+        let pfo = create_elevated_file_operation(
+            hwnd,
+            "Move to Recycle Bin cancelled",
+            "Failed to move to Recycle Bin",
+        )?;
+
+        unsafe {
+            pfo.SetOperationFlags(
+                FOF_ALLOWUNDO
+                    | FOFX_RECYCLEONDELETE
+                    | FOF_NOCONFIRMATION
+                    | FOF_NOCONFIRMMKDIR
+                    | FOF_WANTNUKEWARNING
+                    | FOFX_SHOWELEVATIONPROMPT,
+            )
+            .map_err(|e| format!("Failed to move to Recycle Bin: {}", e.message()))?;
+
+            for p in &remaining {
+                let wide = to_shell_parsing_wide(p)?;
+                let shi: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None)
+                    .map_err(|e| format!("Failed to access '{}': {}", p.display(), e.message()))?;
+                pfo.DeleteItem(&shi, None)
+                    .map_err(|e| format!("Failed to queue '{}': {}", p.display(), e.message()))?;
+            }
+
+            pfo.PerformOperations().map_err(|e| {
+                if is_cancelled_hresult(e.code()) {
+                    "Move to Recycle Bin cancelled".to_string()
+                } else {
+                    format!("Failed to move to Recycle Bin: {}", e.message())
+                }
+            })?;
+        }
+
+        let aborted = unsafe { pfo.GetAnyOperationsAborted() }
+            .map(|b| b.as_bool())
+            .unwrap_or(false);
+        let still_existing = remaining
+            .iter()
+            .copied()
+            .find(|p| p.symlink_metadata().is_ok());
+
+        if aborted && still_existing.is_some() {
+            return Err("Move to Recycle Bin cancelled".to_string());
+        }
+        if let Some(p) = still_existing {
+            return Err(format!(
+                "Failed to move '{}' to Recycle Bin (access denied or file in use)",
+                p.display()
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn restore_items_elevated(items: &[trash::TrashItem]) -> Result<(), String> {
+        let remaining: Vec<&trash::TrashItem> = items
+            .iter()
+            .filter(|it| !it.original_path().exists())
+            .collect();
+        if remaining.is_empty() {
+            return Ok(());
+        }
+
+        let _com = ComInitGuard::new()?;
+        let hwnd = current_ui_hwnd();
+        let pfo = create_elevated_file_operation(
+            hwnd,
+            "Restore from Recycle Bin cancelled",
+            "Failed to restore from Recycle Bin",
+        )?;
+
+        unsafe {
+            pfo.SetOperationFlags(
+                FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR | FOFX_EARLYFAILURE | FOFX_SHOWELEVATIONPROMPT,
+            )
+            .map_err(|e| format!("Failed to restore from Recycle Bin: {}", e.message()))?;
+
+            for item in &remaining {
+                let id_wide: Vec<u16> = item
+                    .id
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let trash_shi: IShellItem =
+                    SHCreateItemFromParsingName(PCWSTR(id_wide.as_ptr()), None)
+                        .map_err(|e| format!("Failed to read Recycle Bin item: {}", e.message()))?;
+                let parent_wide = to_shell_parsing_wide(&item.original_parent)?;
+                let parent_shi: IShellItem =
+                    SHCreateItemFromParsingName(PCWSTR(parent_wide.as_ptr()), None).map_err(
+                        |e| {
+                            format!(
+                                "Failed to access destination '{}': {}",
+                                item.original_parent.display(),
+                                e.message()
+                            )
+                        },
+                    )?;
+                let name_wide: Vec<u16> = item
+                    .name
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                pfo.MoveItem(&trash_shi, &parent_shi, PCWSTR(name_wide.as_ptr()), None)
+                    .map_err(|e| {
+                        format!(
+                            "Failed to queue restore for '{}': {}",
+                            item.original_path().display(),
+                            e.message()
+                        )
+                    })?;
+            }
+
+            pfo.PerformOperations().map_err(|e| {
+                if is_cancelled_hresult(e.code()) {
+                    "Restore from Recycle Bin cancelled".to_string()
+                } else {
+                    format!("Failed to restore from Recycle Bin: {}", e.message())
+                }
+            })?;
+        }
+
+        let aborted = unsafe { pfo.GetAnyOperationsAborted() }
+            .map(|b| b.as_bool())
+            .unwrap_or(false);
+        let missing = remaining
+            .iter()
+            .copied()
+            .find(|it| !it.original_path().exists());
+
+        if aborted && missing.is_some() {
+            return Err("Restore from Recycle Bin cancelled".to_string());
+        }
+        if let Some(it) = missing {
+            return Err(format!(
+                "Failed to restore '{}' from Recycle Bin",
+                it.original_path().display()
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub fn trash_items(paths: &[PathBuf]) -> Result<usize, String> {
     if paths.is_empty() {
         return Ok(0);
     }
     let count = paths.len();
-    trash::delete_all(paths).map_err(|e| format!("Failed to move to Recycle Bin: {e}"))?;
-    Ok(count)
+    match trash::delete_all(paths) {
+        Ok(()) => Ok(count),
+        Err(e) => {
+            #[cfg(windows)]
+            {
+                let any_exists = paths.iter().any(|p| p.symlink_metadata().is_ok());
+                if win_trash::is_trash_elevation_error(&e, any_exists) {
+                    win_trash::trash_items_elevated(paths)?;
+                    return Ok(count);
+                }
+                Err(win_trash::clean_trash_error(
+                    "Failed to move to Recycle Bin",
+                    &e,
+                ))
+            }
+            #[cfg(not(windows))]
+            {
+                Err(format!("Failed to move to Recycle Bin: {e}"))
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -1282,7 +1688,7 @@ pub fn restore_from_trash(original_paths: &[PathBuf]) -> Result<usize, String> {
         return Ok(0);
     }
     let items = trash::os_limited::list()
-        .map_err(|e| format!("Failed to read Recycle Bin: {e}"))?;
+        .map_err(|e| win_trash::clean_trash_error("Failed to read Recycle Bin", &e))?;
     let wanted: std::collections::HashSet<PathBuf> = original_paths.iter().cloned().collect();
     let mut to_restore = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -1299,9 +1705,19 @@ pub fn restore_from_trash(original_paths: &[PathBuf]) -> Result<usize, String> {
         return Err("Item(s) not found in Recycle Bin".to_string());
     }
     let count = to_restore.len();
-    trash::os_limited::restore_all(to_restore)
-        .map_err(|e| format!("Failed to restore from Recycle Bin: {e}"))?;
-    Ok(count)
+    match trash::os_limited::restore_all(to_restore.clone()) {
+        Ok(()) => Ok(count),
+        Err(e) => {
+            if win_trash::is_trash_elevation_error(&e, true) {
+                win_trash::restore_items_elevated(&to_restore)?;
+                return Ok(count);
+            }
+            Err(win_trash::clean_trash_error(
+                "Failed to restore from Recycle Bin",
+                &e,
+            ))
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -2633,5 +3049,65 @@ mod tests {
         assert_eq!(file_entry.modified_str.len(), 20);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_to_shell_parsing_wide_and_trash_error_helpers() {
+        let decode_wide = |wide: Vec<u16>| -> String {
+            String::from_utf16(&wide[..wide.len() - 1]).unwrap()
+        };
+
+        assert_eq!(
+            decode_wide(
+                win_trash::to_shell_parsing_wide(Path::new(
+                    r"\\?\C:\Program Files (x86)\Grinding Gear Games"
+                ))
+                .unwrap()
+            ),
+            r"C:\Program Files (x86)\Grinding Gear Games"
+        );
+        assert_eq!(
+            decode_wide(
+                win_trash::to_shell_parsing_wide(Path::new(r"\\?\UNC\server\share\dir")).unwrap()
+            ),
+            r"\\server\share\dir"
+        );
+
+        let access_denied_src = trash::Error::Os {
+            code: -2144927711,
+            description:
+                "windows error: C:\\Program Files (x86)\\Grinding Gear Games: access denied to the source (0x80270021)"
+                    .to_string(),
+        };
+        assert!(win_trash::is_trash_elevation_error(&access_denied_src, true));
+        assert_eq!(
+            win_trash::clean_trash_error("Failed to move to Recycle Bin", &access_denied_src),
+            "Failed to move to Recycle Bin: C:\\Program Files (x86)\\Grinding Gear Games: access denied to the source (0x80270021)"
+        );
+
+        let access_denied_dest = trash::Error::Os {
+            code: 0x8027_0022_u32 as i32,
+            description: "windows error: access denied to the destination".to_string(),
+        };
+        assert!(win_trash::is_trash_elevation_error(&access_denied_dest, true));
+
+        let requires_elevation = trash::Error::Os {
+            code: 0x8027_0002_u32 as i32,
+            description: "windows error: the operation requires elevation".to_string(),
+        };
+        assert!(win_trash::is_trash_elevation_error(&requires_elevation, true));
+
+        let e_access_denied = trash::Error::Os {
+            code: 0x8007_0005_u32 as i32,
+            description: "windows error: Access is denied.".to_string(),
+        };
+        assert!(win_trash::is_trash_elevation_error(&e_access_denied, true));
+
+        let sharing_violation = trash::Error::Os {
+            code: 0x8027_0027_u32 as i32,
+            description: "windows error: the source is in use by another process".to_string(),
+        };
+        assert!(!win_trash::is_trash_elevation_error(&sharing_violation, true));
     }
 }
