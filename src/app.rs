@@ -1233,6 +1233,7 @@ pub struct FileManagerApp {
     drop_menu: Option<DropMenuState>,
     marquee_start: Option<egui::Pos2>,
     marquee_button: Option<egui::PointerButton>,
+    marquee_base_selected: HashSet<PathBuf>,
 
     last_auto_check: std::time::Instant,
     last_dir_mtime: Option<std::time::SystemTime>,
@@ -1423,6 +1424,7 @@ impl FileManagerApp {
             drop_menu: None,
             marquee_start: None,
             marquee_button: None,
+            marquee_base_selected: HashSet::new(),
             last_auto_check: std::time::Instant::now(),
             last_dir_mtime: None,
             closed_tabs: Vec::new(),
@@ -5058,7 +5060,8 @@ impl FileManagerApp {
                     primary_down,
                     middle_down,
                     pointer_pos,
-                    mods_ctrl_shift,
+                    mods_ctrl,
+                    mods_shift,
                 ) = ui.input(|i| {
                     (
                         i.pointer.primary_pressed(),
@@ -5066,9 +5069,11 @@ impl FileManagerApp {
                         i.pointer.primary_down(),
                         i.pointer.button_down(egui::PointerButton::Middle),
                         i.pointer.interact_pos(),
-                        i.modifiers.ctrl || i.modifiers.shift,
+                        i.modifiers.ctrl || i.modifiers.command,
+                        i.modifiers.shift,
                     )
                 });
+                let mods_ctrl_shift = mods_ctrl || mods_shift;
 
                 let overlay_open = egui::Popup::is_any_open(ui.ctx())
                     || self.drop_menu.is_some()
@@ -5080,6 +5085,12 @@ impl FileManagerApp {
                     if middle_pressed {
                         self.marquee_start = pointer_pos;
                         self.marquee_button = Some(egui::PointerButton::Middle);
+                        if mods_ctrl_shift {
+                            self.marquee_base_selected =
+                                self.tabs[self.active_tab].selected.clone();
+                        } else {
+                            self.marquee_base_selected.clear();
+                        }
                     } else if primary_pressed && !any_row_interacted {
                         let on_row = pointer_pos.is_some_and(|p| {
                             row_rects.iter().any(|(_, r)| r.contains(p))
@@ -5087,7 +5098,11 @@ impl FileManagerApp {
                         if !on_row {
                             self.marquee_start = pointer_pos;
                             self.marquee_button = Some(egui::PointerButton::Primary);
-                            if !mods_ctrl_shift {
+                            if mods_ctrl_shift {
+                                self.marquee_base_selected =
+                                    self.tabs[self.active_tab].selected.clone();
+                            } else {
+                                self.marquee_base_selected.clear();
                                 self.tabs[self.active_tab].selected.clear();
                             }
                         }
@@ -5112,10 +5127,18 @@ impl FileManagerApp {
                                 egui::StrokeKind::Inside,
                             );
                             let tab = &mut self.tabs[self.active_tab];
-                            tab.selected.clear();
+                            tab.selected = self.marquee_base_selected.clone();
                             for (p, r) in &row_rects {
                                 if r.intersects(marquee) {
-                                    tab.selected.insert(p.clone());
+                                    if mods_ctrl && !mods_shift {
+                                        if tab.selected.contains(p) {
+                                            tab.selected.remove(p);
+                                        } else {
+                                            tab.selected.insert(p.clone());
+                                        }
+                                    } else {
+                                        tab.selected.insert(p.clone());
+                                    }
                                 }
                             }
                         }
@@ -5124,6 +5147,7 @@ impl FileManagerApp {
                 if !marquee_active {
                     self.marquee_start = None;
                     self.marquee_button = None;
+                    self.marquee_base_selected.clear();
                 }
             },
         );
