@@ -959,294 +959,42 @@ fn unique_dest_path(dest_dir: &Path, file_name: &str) -> PathBuf {
     dest_dir.join(format!("{file_name}_copy"))
 }
 
-fn collect_copy_tasks(
-    src: &Path,
-    dst: &Path,
-    tasks: &mut Vec<(PathBuf, PathBuf)>,
-) -> std::io::Result<()> {
-    if !src.is_dir() {
-        tasks.push((src.to_path_buf(), dst.to_path_buf()));
-        return Ok(());
+fn transfer_items_impl(
+    sources: &[PathBuf],
+    dest_dir: &Path,
+    is_move: bool,
+    silent: bool,
+) -> Result<usize, String> {
+    let same_folder_copy = !is_move
+        && sources
+            .iter()
+            .all(|s| s.parent() == Some(dest_dir));
+    #[cfg(windows)]
+    {
+        win_trash::shell_transfer_items(sources, dest_dir, is_move, same_folder_copy, silent)
     }
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let ty = entry.file_type()?;
-        let target = dst.join(entry.file_name());
-        if ty.is_dir() {
-            collect_copy_tasks(&entry.path(), &target, tasks)?;
-        } else {
-            tasks.push((entry.path(), target));
-        }
-    }
-    Ok(())
-}
-
-fn run_parallel_copy_tasks(
-    tasks: &[(PathBuf, PathBuf)],
-    label: &str,
-    progress_tx: Option<&std::sync::mpsc::Sender<TaskProgress>>,
-) -> Result<(), String> {
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-    let total = tasks.len();
-    if total == 0 {
-        return Ok(());
-    }
-    if total == 1 {
-        let (src, dst) = &tasks[0];
-        let name = src
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_string();
-        if let Some(tx) = progress_tx {
-            let _ = tx.send(TaskProgress {
-                label: label.to_string(),
-                done: 0,
-                total,
-                current_item: name.clone(),
-            });
-        }
-        fs::copy(src, dst).map_err(|e| format!("Failed to copy '{}': {e}", src.display()))?;
-        if let Some(tx) = progress_tx {
-            let _ = tx.send(TaskProgress {
-                label: label.to_string(),
-                done: 1,
-                total,
-                current_item: name,
-            });
-        }
-        return Ok(());
-    }
-
-    let next_idx = AtomicUsize::new(0);
-    let done = AtomicUsize::new(0);
-    let has_err = AtomicBool::new(false);
-    let first_err: Mutex<Option<String>> = Mutex::new(None);
-    let max_threads = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(4, 8))
-        .unwrap_or(4);
-    let workers = total.min(max_threads);
-
-    std::thread::scope(|s| {
-        for _ in 0..workers {
-            s.spawn(|| loop {
-                if has_err.load(Ordering::Relaxed) {
-                    break;
-                }
-                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                if idx >= total {
-                    break;
-                }
-                let (src, dst) = &tasks[idx];
-                if let Err(e) = fs::copy(src, dst) {
-                    has_err.store(true, Ordering::Relaxed);
-                    if let Ok(mut err) = first_err.lock() {
-                        if err.is_none() {
-                            *err = Some(format!("Failed to copy '{}': {e}", src.display()));
-                        }
-                    }
-                    break;
-                }
-                let cur_done = done.fetch_add(1, Ordering::Relaxed) + 1;
-                if let Some(tx) = progress_tx {
-                    if cur_done == total || cur_done % 8 == 0 || total <= 24 {
-                        let name = src
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("")
-                            .to_string();
-                        let _ = tx.send(TaskProgress {
-                            label: label.to_string(),
-                            done: cur_done,
-                            total,
-                            current_item: name,
-                        });
-                    }
-                }
-            });
-        }
-    });
-
-    if let Some(err) = first_err.into_inner().ok().flatten() {
-        return Err(err);
-    }
-    Ok(())
-}
-
-/// Returns the names of source items that already exist in `dest_dir`
-/// (excluding items whose parent is already `dest_dir` when moving).
-pub fn find_conflicts(sources: &[PathBuf], dest_dir: &Path, is_move: bool) -> Vec<String> {
-    let mut conflicts = Vec::new();
-    for src in sources {
-        if is_move && src.parent() == Some(dest_dir) {
-            continue;
-        }
-        let Some(name) = src.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if dest_dir.join(name).exists() {
-            conflicts.push(name.to_string());
-        }
-    }
-    conflicts
-}
-
-fn remove_existing_target(dst: &Path) -> Result<(), String> {
-    if !dst.exists() {
-        return Ok(());
-    }
-    if dst.is_dir() {
-        fs::remove_dir_all(dst)
-            .map_err(|e| format!("Failed to replace existing folder '{}': {e}", dst.display()))
-    } else {
-        fs::remove_file(dst)
-            .map_err(|e| format!("Failed to replace existing file '{}': {e}", dst.display()))
+    #[cfg(not(windows))]
+    {
+        let _ = (sources, dest_dir, is_move, same_folder_copy, silent);
+        Err("File Explorer copy/move is only supported on Windows".to_string())
     }
 }
 
-#[cfg(test)]
 pub fn copy_items(sources: &[PathBuf], dest_dir: &Path) -> Result<usize, String> {
-    copy_items_with_mode(sources, dest_dir, false)
-}
-
-#[cfg(test)]
-pub fn copy_items_with_mode(
-    sources: &[PathBuf],
-    dest_dir: &Path,
-    replace: bool,
-) -> Result<usize, String> {
-    copy_items_with_progress(sources, dest_dir, replace, None)
-}
-
-pub fn copy_items_with_progress(
-    sources: &[PathBuf],
-    dest_dir: &Path,
-    replace: bool,
-    progress_tx: Option<&std::sync::mpsc::Sender<TaskProgress>>,
-) -> Result<usize, String> {
-    let mut tasks: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let mut count = 0;
-    for src in sources {
-        let name = src
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| format!("Invalid path: {}", src.display()))?;
-        let dst = if replace {
-            dest_dir.join(name)
-        } else {
-            unique_dest_path(dest_dir, name)
-        };
-        if src == &dst {
-            continue;
-        }
-        if src.is_dir() {
-            if dst.starts_with(src) {
-                return Err(format!("Cannot copy folder '{}' into itself", name));
-            }
-            if replace && dst.is_file() {
-                remove_existing_target(&dst)?;
-            }
-        } else if replace && dst.is_dir() {
-            remove_existing_target(&dst)?;
-        }
-        collect_copy_tasks(src, &dst, &mut tasks)
-            .map_err(|e| format!("Failed to prepare copy '{}': {e}", src.display()))?;
-        count += 1;
-    }
-    run_parallel_copy_tasks(&tasks, "Copying", progress_tx)?;
-    Ok(count)
+    transfer_items_impl(sources, dest_dir, false, false)
 }
 
 pub fn move_items(sources: &[PathBuf], dest_dir: &Path) -> Result<usize, String> {
-    move_items_with_mode(sources, dest_dir, false)
+    transfer_items_impl(sources, dest_dir, true, false)
 }
 
-pub fn move_items_with_mode(
-    sources: &[PathBuf],
-    dest_dir: &Path,
-    replace: bool,
-) -> Result<usize, String> {
-    move_items_with_progress(sources, dest_dir, replace, None)
+#[cfg(windows)]
+pub fn cache_current_ui_hwnd() {
+    win_trash::cache_current_ui_hwnd();
 }
 
-pub fn move_items_with_progress(
-    sources: &[PathBuf],
-    dest_dir: &Path,
-    replace: bool,
-    progress_tx: Option<&std::sync::mpsc::Sender<TaskProgress>>,
-) -> Result<usize, String> {
-    let total = sources
-        .iter()
-        .filter(|s| s.parent() != Some(dest_dir))
-        .count();
-    let mut count = 0;
-    let mut pending_file_copies: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for src in sources {
-        if src.parent() == Some(dest_dir) {
-            continue;
-        }
-        let name = src
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| format!("Invalid path: {}", src.display()))?;
-        if let Some(tx) = progress_tx {
-            let _ = tx.send(TaskProgress {
-                label: "Moving".to_string(),
-                done: count,
-                total,
-                current_item: name.to_string(),
-            });
-        }
-        let dst = if replace {
-            dest_dir.join(name)
-        } else {
-            unique_dest_path(dest_dir, name)
-        };
-        if src.is_dir() && dst.starts_with(src) {
-            return Err(format!("Cannot move folder '{}' into itself", name));
-        }
-        if replace && dst.exists() {
-            remove_existing_target(&dst)?;
-        }
-
-        if fs::rename(src, &dst).is_err() {
-            // Cross-drive move fallback: parallel copy then delete original
-            if src.is_dir() {
-                let mut tasks = Vec::new();
-                collect_copy_tasks(src, &dst, &mut tasks)
-                    .map_err(|e| format!("Failed to move '{}': {e}", src.display()))?;
-                run_parallel_copy_tasks(&tasks, "Moving", progress_tx)?;
-                fs::remove_dir_all(src)
-                    .map_err(|e| format!("Copied '{}', but failed to remove original: {e}", src.display()))?;
-                count += 1;
-            } else {
-                pending_file_copies.push((src.clone(), dst));
-            }
-        } else {
-            count += 1;
-            if let Some(tx) = progress_tx {
-                let _ = tx.send(TaskProgress {
-                    label: "Moving".to_string(),
-                    done: count,
-                    total,
-                    current_item: name.to_string(),
-                });
-            }
-        }
-    }
-    if !pending_file_copies.is_empty() {
-        run_parallel_copy_tasks(&pending_file_copies, "Moving", progress_tx)?;
-        for (src, _) in &pending_file_copies {
-            fs::remove_file(src)
-                .map_err(|e| format!("Copied '{}', but failed to remove original: {e}", src.display()))?;
-            count += 1;
-        }
-    }
-    Ok(count)
-}
+#[cfg(not(windows))]
+pub fn cache_current_ui_hwnd() {}
 
 pub fn rename_item(path: &Path, new_name: &str) -> Result<PathBuf, String> {
     let trimmed = new_name.trim();
@@ -1277,8 +1025,8 @@ mod win_trash {
     use windows::core::{HRESULT, PCWSTR};
     use windows::Win32::Foundation::{ERROR_CANCELLED, E_ACCESSDENIED, HWND, RPC_E_CHANGED_MODE};
     use windows::Win32::System::Com::{
-        BIND_OPTS, BIND_OPTS3, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
-        COINIT_DISABLE_OLE1DDE, CoGetObject, CoInitializeEx, CoUninitialize,
+        BIND_OPTS, BIND_OPTS3, CLSCTX_ALL, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
+        COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoGetObject, CoInitializeEx, CoUninitialize,
     };
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
@@ -1286,8 +1034,8 @@ mod win_trash {
         COPYENGINE_E_ACCESS_DENIED_DEST, COPYENGINE_E_ACCESS_DENIED_SRC, COPYENGINE_E_CANCELLED,
         COPYENGINE_E_REQUIRES_ELEVATION, COPYENGINE_E_USER_CANCELLED, FOFX_EARLYFAILURE,
         FOFX_RECYCLEONDELETE, FOFX_SHOWELEVATIONPROMPT, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
-        FOF_NOCONFIRMMKDIR, FOF_WANTNUKEWARNING, IFileOperation, IShellItem,
-        SHCreateItemFromParsingName,
+        FOF_NOCONFIRMMKDIR, FOF_NOERRORUI, FOF_RENAMEONCOLLISION, FOF_SILENT, FOF_WANTNUKEWARNING,
+        FileOperation, IFileOperation, IShellItem, SHCreateItemFromParsingName,
     };
     use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
@@ -1499,6 +1247,104 @@ mod win_trash {
             let _ = unsafe { pfo.SetOwnerWindow(hwnd) };
         }
         Ok(pfo)
+    }
+
+    pub(super) fn cache_current_ui_hwnd() {
+        let _ = current_ui_hwnd();
+    }
+
+    pub(super) fn shell_transfer_items(
+        sources: &[PathBuf],
+        dest_dir: &Path,
+        is_move: bool,
+        same_folder_copy: bool,
+        silent: bool,
+    ) -> Result<usize, String> {
+        let filtered: Vec<&PathBuf> = if is_move {
+            sources
+                .iter()
+                .filter(|s| s.as_path() != dest_dir && s.parent() != Some(dest_dir))
+                .collect()
+        } else {
+            sources.iter().collect()
+        };
+        if filtered.is_empty() {
+            return Ok(0);
+        }
+
+        let _com = ComInitGuard::new()?;
+        let hwnd = if silent {
+            HWND(std::ptr::null_mut())
+        } else {
+            current_ui_hwnd()
+        };
+        let op_label = if is_move { "Move" } else { "Copy" };
+
+        let pfo: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL) }
+            .map_err(|e| {
+                format!(
+                    "{op_label} failed to initialize File Explorer: {}",
+                    e.message()
+                )
+            })?;
+
+        if !hwnd.0.is_null() {
+            let _ = unsafe { pfo.SetOwnerWindow(hwnd) };
+        }
+
+        let mut flags = FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR | FOFX_SHOWELEVATIONPROMPT;
+        if same_folder_copy {
+            flags |= FOF_RENAMEONCOLLISION;
+        }
+        if silent {
+            flags |= FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI;
+        }
+
+        unsafe {
+            pfo.SetOperationFlags(flags)
+                .map_err(|e| format!("{op_label} failed: {}", e.message()))?;
+
+            let dest_wide = to_shell_parsing_wide(dest_dir)?;
+            let dest_shi: IShellItem =
+                SHCreateItemFromParsingName(PCWSTR(dest_wide.as_ptr()), None).map_err(|e| {
+                    format!(
+                        "Failed to access destination '{}': {}",
+                        dest_dir.display(),
+                        e.message()
+                    )
+                })?;
+
+            for src in &filtered {
+                let src_wide = to_shell_parsing_wide(src)?;
+                let src_shi: IShellItem =
+                    SHCreateItemFromParsingName(PCWSTR(src_wide.as_ptr()), None).map_err(|e| {
+                        format!("Failed to access '{}': {}", src.display(), e.message())
+                    })?;
+                if is_move {
+                    pfo.MoveItem(&src_shi, &dest_shi, PCWSTR::null(), None)
+                } else {
+                    pfo.CopyItem(&src_shi, &dest_shi, PCWSTR::null(), None)
+                }
+                .map_err(|e| format!("Failed to queue '{}': {}", src.display(), e.message()))?;
+            }
+
+            pfo.PerformOperations().map_err(|e| {
+                if is_cancelled_hresult(e.code()) {
+                    format!("{op_label} cancelled")
+                } else {
+                    format!("{op_label} failed: {}", e.message())
+                }
+            })?;
+        }
+
+        let aborted = unsafe { pfo.GetAnyOperationsAborted() }
+            .map(|b| b.as_bool())
+            .unwrap_or(false);
+        if aborted {
+            return Err(format!("{op_label} cancelled"));
+        }
+
+        Ok(filtered.len())
     }
 
     pub(super) fn trash_items_elevated(paths: &[PathBuf]) -> Result<(), String> {
@@ -2153,9 +1999,9 @@ pub fn extract_archive_with_progress(
     for item in extracted_items {
         if let Some(name) = item.file_name().and_then(|n| n.to_str()) {
             let dst = unique_dest_path(parent, name);
-            if let Err(e) = move_items_with_mode(&[item], parent, false) {
+            if let Err(e) = fs::rename(&item, &dst) {
                 let _ = fs::remove_dir_all(&tmp_dir);
-                return Err(e);
+                return Err(format!("Failed to move extracted '{}': {e}", item.display()));
             }
             created_paths.push(dst);
         }
@@ -2797,14 +2643,14 @@ mod tests {
         let file1 = create_file(&folder_a, "hello.txt").unwrap();
         fs::write(&file1, b"hello rustdir").unwrap();
 
-        let copied = copy_items(&[file1.clone()], &folder_a).unwrap();
+        let copied = transfer_items_impl(&[file1.clone()], &folder_a, false, true).unwrap();
         assert_eq!(copied, 1);
         assert!(folder_a.join("hello - Copy.txt").exists());
 
         let renamed = rename_item(&file1, "world.txt").unwrap();
         assert!(renamed.exists());
 
-        let moved = move_items(&[renamed.clone()], &folder_b).unwrap();
+        let moved = transfer_items_impl(&[renamed.clone()], &folder_b, true, true).unwrap();
         assert_eq!(moved, 1);
         assert!(!renamed.exists());
         assert!(folder_b.join("world.txt").exists());
@@ -2872,17 +2718,12 @@ mod tests {
         let dst_file = create_file(&dst_dir, "dup.txt").unwrap();
         fs::write(&dst_file, b"old content").unwrap();
 
-        assert_eq!(
-            find_conflicts(std::slice::from_ref(&src_file), &dst_dir, false),
-            vec!["dup.txt".to_string()]
-        );
-
-        let copied = copy_items_with_mode(std::slice::from_ref(&src_file), &dst_dir, true).unwrap();
+        let copied = transfer_items_impl(std::slice::from_ref(&src_file), &dst_dir, false, true).unwrap();
         assert_eq!(copied, 1);
         assert_eq!(fs::read_to_string(&dst_file).unwrap(), "new content");
 
         fs::write(&src_file, b"moved content").unwrap();
-        let moved = move_items_with_mode(std::slice::from_ref(&src_file), &dst_dir, true).unwrap();
+        let moved = transfer_items_impl(std::slice::from_ref(&src_file), &dst_dir, true, true).unwrap();
         assert_eq!(moved, 1);
         assert!(!src_file.exists());
         assert_eq!(fs::read_to_string(&dst_file).unwrap(), "moved content");

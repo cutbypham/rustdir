@@ -203,26 +203,73 @@ struct FileClipboard {
 }
 
 #[derive(Debug, Clone)]
-enum ReplaceKind {
-    Transfer {
-        is_move: bool,
-        clear_clipboard: bool,
-        sources: Vec<PathBuf>,
-        dest_dir: PathBuf,
-    },
-    Extract {
-        archive: PathBuf,
-        into_subfolder: bool,
-    },
+struct InlineRenameState {
+    target: PathBuf,
+    input: String,
+    just_started: bool,
+}
+
+fn stem_char_len(name: &str) -> usize {
+    if let Some(dot_idx) = name.rfind('.') {
+        if dot_idx > 0 {
+            return name[..dot_idx].chars().count();
+        }
+    }
+    name.chars().count()
+}
+
+fn show_inline_rename_edit(
+    ui: &mut egui::Ui,
+    rename: &mut InlineRenameState,
+    is_dir: bool,
+    width: f32,
+    actions: &mut Vec<PendingAction>,
+) {
+    let id = ui.scope_id().with(("inline_rename", &rename.target));
+    let edit = egui::TextEdit::singleline(&mut rename.input)
+        .id(id)
+        .desired_width(width.max(40.0))
+        .margin(egui::Margin::symmetric(4, 1))
+        .font(egui::FontId::proportional(13.0));
+    let resp = ui.add(edit);
+
+    if rename.just_started {
+        resp.request_focus();
+        if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), resp.id) {
+            let sel_end = if is_dir {
+                rename.input.chars().count()
+            } else {
+                stem_char_len(&rename.input)
+            };
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(sel_end),
+            )));
+            state.store(ui.ctx(), resp.id);
+        }
+        rename.just_started = false;
+    }
+
+    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+    let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+
+    if esc {
+        actions.push(PendingAction::CancelRename);
+    } else if enter || resp.lost_focus() {
+        actions.push(PendingAction::CommitRename {
+            target: rename.target.clone(),
+            new_name: rename.input.clone(),
+        });
+    }
 }
 
 #[derive(Debug, Clone)]
 enum ActiveModal {
     NewFolder { input: String },
     NewFile { input: String },
-    Rename { target: PathBuf, input: String },
     ReplaceConfirm {
-        kind: ReplaceKind,
+        archive: PathBuf,
+        into_subfolder: bool,
         conflicts: Vec<String>,
     },
     ExtractPrompt {
@@ -279,6 +326,8 @@ enum PendingAction {
     Cut(Vec<PathBuf>),
     Paste(PathBuf),
     StartRename(PathBuf),
+    CommitRename { target: PathBuf, new_name: String },
+    CancelRename,
     StartNewFolder,
     StartNewFile,
     RequestTrash(Vec<PathBuf>),
@@ -1309,6 +1358,7 @@ pub struct FileManagerApp {
     drag_payload: Option<Vec<PathBuf>>,
     dragging_tab_id: Option<u64>,
     drop_menu: Option<DropMenuState>,
+    inline_rename: Option<InlineRenameState>,
     marquee_start: Option<egui::Pos2>,
     marquee_button: Option<egui::PointerButton>,
     marquee_base_selected: HashSet<PathBuf>,
@@ -1504,6 +1554,7 @@ impl FileManagerApp {
             drag_payload: None,
             dragging_tab_id: None,
             drop_menu: None,
+            inline_rename: None,
             marquee_start: None,
             marquee_button: None,
             marquee_base_selected: HashSet::new(),
@@ -1712,6 +1763,7 @@ impl FileManagerApp {
     }
 
     fn navigate_to(&mut self, target: PathBuf) {
+        self.inline_rename = None;
         if !target.exists() {
             self.set_status(format!("Path does not exist: {}", target.display()), true);
             return;
@@ -2045,10 +2097,8 @@ impl FileManagerApp {
             match fs_ops::find_extract_conflicts(&archive, into_subfolder) {
                 Ok(conflicts) if !conflicts.is_empty() => {
                     self.modal = Some(ActiveModal::ReplaceConfirm {
-                        kind: ReplaceKind::Extract {
-                            archive,
-                            into_subfolder,
-                        },
+                        archive,
+                        into_subfolder,
                         conflicts,
                     });
                     return;
@@ -2108,7 +2158,6 @@ impl FileManagerApp {
         clear_clipboard: bool,
         sources: Vec<PathBuf>,
         dest_dir: PathBuf,
-        replace: Option<bool>,
     ) {
         let sources: Vec<PathBuf> = if is_move {
             sources
@@ -2122,35 +2171,7 @@ impl FileManagerApp {
             return;
         }
 
-        // Same-folder copy should duplicate ("name (1)") rather than asking to replace a file with itself.
-        let same_folder_copy = !is_move
-            && sources
-                .iter()
-                .all(|s| s.parent() == Some(dest_dir.as_path()));
-        let effective_replace = if same_folder_copy {
-            Some(false)
-        } else {
-            replace
-        };
-
-        if effective_replace.is_none() {
-            let conflicts = fs_ops::find_conflicts(&sources, &dest_dir, is_move);
-            if !conflicts.is_empty() {
-                self.modal = Some(ActiveModal::ReplaceConfirm {
-                    kind: ReplaceKind::Transfer {
-                        is_move,
-                        clear_clipboard,
-                        sources,
-                        dest_dir,
-                    },
-                    conflicts,
-                });
-                return;
-            }
-        }
-
-        let do_replace = effective_replace.unwrap_or(false);
-        let expected_moves: Vec<(PathBuf, PathBuf)> = if is_move && !do_replace {
+        let expected_moves: Vec<(PathBuf, PathBuf)> = if is_move {
             sources
                 .iter()
                 .filter_map(|s| {
@@ -2162,30 +2183,31 @@ impl FileManagerApp {
             Vec::new()
         };
 
+        fs_ops::cache_current_ui_hwnd();
         let (tx, rx) = mpsc::channel();
-        let (ptx, prx) = mpsc::channel();
         self.transfer_rx = Some(rx);
-        self.task_progress_rx = Some(prx);
-        self.task_progress = Some(TaskProgress {
-            label: if is_move { "Moving" } else { "Copying" }.to_string(),
-            done: 0,
-            total: sources.len(),
-            current_item: String::new(),
-        });
         self.set_status(if is_move { "Moving..." } else { "Copying..." }, false);
         let ctx_rep = ctx.clone();
         std::thread::spawn(move || {
             let res = if is_move {
-                fs_ops::move_items_with_progress(&sources, &dest_dir, do_replace, Some(&ptx))
+                fs_ops::move_items(&sources, &dest_dir)
             } else {
-                fs_ops::copy_items_with_progress(&sources, &dest_dir, do_replace, Some(&ptx))
+                fs_ops::copy_items(&sources, &dest_dir)
+            };
+            let actual_moves = if is_move && res.is_ok() {
+                expected_moves
+                    .into_iter()
+                    .filter(|(orig, moved)| !orig.exists() && moved.exists())
+                    .collect()
+            } else {
+                Vec::new()
             };
             let out = res.map(|count| TransferJobResult {
                 is_move,
                 clear_clipboard,
                 count,
                 dest_dir,
-                expected_moves,
+                expected_moves: actual_moves,
             });
             let _ = tx.send(out);
             ctx_rep.request_repaint();
@@ -2245,7 +2267,7 @@ impl FileManagerApp {
             PendingAction::Paste(dest_dir) => {
                 if let Some(clip) = self.clipboard.clone() {
                     let is_move = clip.op == ClipboardOp::Cut;
-                    self.execute_transfer(ctx, is_move, is_move, clip.paths, dest_dir, None);
+                    self.execute_transfer(ctx, is_move, is_move, clip.paths, dest_dir);
                 }
             }
             PendingAction::StartRename(target) => {
@@ -2254,10 +2276,51 @@ impl FileManagerApp {
                     .and_then(|n| n.to_str())
                     .unwrap_or("")
                     .to_string();
-                self.modal = Some(ActiveModal::Rename {
+                self.inline_rename = Some(InlineRenameState {
                     target,
                     input: name,
+                    just_started: true,
                 });
+            }
+            PendingAction::CancelRename => {
+                self.inline_rename = None;
+            }
+            PendingAction::CommitRename { target, new_name } => {
+                self.inline_rename = None;
+                let orig_name = target
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("");
+                if new_name.trim() == orig_name {
+                    return;
+                }
+                match fs_ops::rename_item(&target, &new_name) {
+                    Ok(new_path) => {
+                        let tab = &mut self.tabs[self.active_tab];
+                        tab.selected.clear();
+                        tab.selected.insert(new_path.clone());
+                        if self.favorites.remove(&target) {
+                            self.favorites.insert(new_path.clone());
+                            self.save_session();
+                        }
+                        let msg = format!("Renamed to '{}'", new_name.trim());
+                        self.undo_stack.push(UndoEntry {
+                            label: msg.clone(),
+                            action: UndoAction::Rename {
+                                from: target,
+                                to: new_path,
+                            },
+                            created_at: std::time::Instant::now(),
+                        });
+                        self.show_undo_toast = true;
+                        self.reload_active_tab();
+                        self.set_status(msg, false);
+                    }
+                    Err(e) => {
+                        self.reload_active_tab();
+                        self.set_status(e, true);
+                    }
+                }
             }
             PendingAction::StartNewFolder => {
                 self.modal = Some(ActiveModal::NewFolder {
@@ -2285,7 +2348,10 @@ impl FileManagerApp {
                             self.reload_active_tab();
                             self.set_status(msg, false);
                         }
-                        Err(e) => self.set_status(e, true),
+                        Err(e) => {
+                            self.reload_active_tab();
+                            self.set_status(e, true);
+                        }
                     }
                 }
             }
@@ -2294,10 +2360,10 @@ impl FileManagerApp {
                 self.set_status("Copied path to clipboard", false);
             }
             PendingAction::MoveTo(sources, dest_dir) => {
-                self.execute_transfer(ctx, true, false, sources, dest_dir, None);
+                self.execute_transfer(ctx, true, false, sources, dest_dir);
             }
             PendingAction::CopyTo(sources, dest_dir) => {
-                self.execute_transfer(ctx, false, false, sources, dest_dir, None);
+                self.execute_transfer(ctx, false, false, sources, dest_dir);
             }
             PendingAction::Undo => {
                 if let Some(entry) = self.undo_stack.pop() {
@@ -2349,7 +2415,10 @@ impl FileManagerApp {
                             self.reload_active_tab();
                             self.set_status(msg, false);
                         }
-                        Err(e) => self.set_status(e, true),
+                        Err(e) => {
+                            self.reload_active_tab();
+                            self.set_status(e, true);
+                        }
                     }
                 }
             }
@@ -3896,7 +3965,30 @@ impl FileManagerApp {
                                                 )
                                                 .on_hover_text("Favorite (pinned to top)");
                                             }
-                                            ui.add(egui::Label::new(name_job).truncate());
+                                            let is_renaming_this = self
+                                                .inline_rename
+                                                .as_ref()
+                                                .is_some_and(|r| r.target == item.path);
+                                            if let Some(rename) = self
+                                                .inline_rename
+                                                .as_mut()
+                                                .filter(|r| r.target == item.path)
+                                            {
+                                                ui.label(
+                                                    egui::RichText::new(entry_icon(item)).size(13.0),
+                                                );
+                                                let avail = ui.available_width().max(50.0);
+                                                show_inline_rename_edit(
+                                                    ui,
+                                                    rename,
+                                                    item.is_dir,
+                                                    avail,
+                                                    actions,
+                                                );
+                                            } else {
+                                                ui.add(egui::Label::new(name_job).truncate());
+                                            }
+                                            let _ = is_renaming_this;
                                         });
                                     });
 
@@ -3904,11 +3996,19 @@ impl FileManagerApp {
                                     gate_rects.push(frame_inner.response.rect);
                                 }
 
+                                let is_renaming_this = self
+                                    .inline_rename
+                                    .as_ref()
+                                    .is_some_and(|r| r.target == item.path);
                                 let resp = ui
                                     .interact(
                                         frame_inner.response.rect,
                                         row_id,
-                                        egui::Sense::click_and_drag(),
+                                        if is_renaming_this {
+                                            egui::Sense::hover()
+                                        } else {
+                                            egui::Sense::click_and_drag()
+                                        },
                                     )
                                     .on_hover_text(&item.name);
 
@@ -4630,9 +4730,17 @@ impl FileManagerApp {
                                         let tile_w = rr.widths[offset];
                                         let is_selected =
                                             self.tabs[self.active_tab].selected.contains(&entry.path);
+                                        let is_renaming_this = self
+                                            .inline_rename
+                                            .as_ref()
+                                            .is_some_and(|r| r.target == entry.path);
                                         let (tile_rect, tile_resp) = ui.allocate_exact_size(
                                             egui::vec2(tile_w, row_h),
-                                            egui::Sense::click_and_drag(),
+                                            if is_renaming_this {
+                                                egui::Sense::hover()
+                                            } else {
+                                                egui::Sense::click_and_drag()
+                                            },
                                         );
                                         let is_hovered =
                                             tile_resp.hovered() || ui.rect_contains_pointer(tile_rect);
@@ -4688,54 +4796,56 @@ impl FileManagerApp {
                                                 )
                                                 .with_texture(tex.id(), uv_rect),
                                             );
-                                            let mut name_job = highlighted_name_job(
-                                                "",
-                                                &entry.name,
-                                                &active_filter,
-                                                egui::Color32::WHITE,
-                                                is_selected,
-                                                pal,
-                                            );
-                                            name_job.wrap.max_width =
-                                                (tile_rect.width() - 12.0).max(24.0);
-                                            name_job.wrap.max_rows = 2;
-                                            name_job.wrap.break_anywhere = true;
-                                            let galley = p.layout_job(name_job);
-                                            let cap_h = (galley.size().y + 6.0)
-                                                .clamp(20.0, (row_h * 0.48).max(20.0));
-                                            let cap_rect = egui::Rect::from_min_max(
-                                                egui::pos2(
-                                                    tile_rect.left(),
-                                                    tile_rect.bottom() - cap_h,
-                                                ),
-                                                tile_rect.max,
-                                            );
-                                            let cap_alpha = if is_selected || is_hovered {
-                                                215
-                                            } else {
-                                                165
-                                            };
-                                            p.rect_filled(
-                                                cap_rect,
-                                                egui::CornerRadius {
-                                                    nw: 0,
-                                                    ne: 0,
-                                                    sw: 6,
-                                                    se: 6,
-                                                },
-                                                egui::Color32::from_rgba_unmultiplied(
-                                                    18, 20, 24, cap_alpha,
-                                                ),
-                                            );
-                                            let clipped_p = p.with_clip_rect(cap_rect);
-                                            clipped_p.galley(
-                                                egui::pos2(
-                                                    cap_rect.left() + 6.0,
-                                                    cap_rect.center().y - galley.size().y * 0.5,
-                                                ),
-                                                galley,
-                                                egui::Color32::WHITE,
-                                            );
+                                            if !is_renaming_this {
+                                                let mut name_job = highlighted_name_job(
+                                                    "",
+                                                    &entry.name,
+                                                    &active_filter,
+                                                    egui::Color32::WHITE,
+                                                    is_selected,
+                                                    pal,
+                                                );
+                                                name_job.wrap.max_width =
+                                                    (tile_rect.width() - 12.0).max(24.0);
+                                                name_job.wrap.max_rows = 2;
+                                                name_job.wrap.break_anywhere = true;
+                                                let galley = p.layout_job(name_job);
+                                                let cap_h = (galley.size().y + 6.0)
+                                                    .clamp(20.0, (row_h * 0.48).max(20.0));
+                                                let cap_rect = egui::Rect::from_min_max(
+                                                    egui::pos2(
+                                                        tile_rect.left(),
+                                                        tile_rect.bottom() - cap_h,
+                                                    ),
+                                                    tile_rect.max,
+                                                );
+                                                let cap_alpha = if is_selected || is_hovered {
+                                                    215
+                                                } else {
+                                                    165
+                                                };
+                                                p.rect_filled(
+                                                    cap_rect,
+                                                    egui::CornerRadius {
+                                                        nw: 0,
+                                                        ne: 0,
+                                                        sw: 6,
+                                                        se: 6,
+                                                    },
+                                                    egui::Color32::from_rgba_unmultiplied(
+                                                        18, 20, 24, cap_alpha,
+                                                    ),
+                                                );
+                                                let clipped_p = p.with_clip_rect(cap_rect);
+                                                clipped_p.galley(
+                                                    egui::pos2(
+                                                        cap_rect.left() + 6.0,
+                                                        cap_rect.center().y - galley.size().y * 0.5,
+                                                    ),
+                                                    galley,
+                                                    egui::Color32::WHITE,
+                                                );
+                                            }
                                         } else {
                                             p.rect_filled(tile_rect, 6.0, bg);
                                             let icon_sz = (row_h * 0.34).clamp(20.0, 56.0);
@@ -4756,30 +4866,32 @@ impl FileManagerApp {
                                             } else {
                                                 pal.text_primary
                                             };
-                                            let mut name_job = highlighted_name_job(
-                                                "",
-                                                &entry.name,
-                                                &active_filter,
-                                                base_color,
-                                                is_selected,
-                                                pal,
-                                            );
-                                            name_job.wrap.max_width =
-                                                (tile_rect.width() - 12.0).max(24.0);
-                                            name_job.wrap.max_rows = 2;
-                                            name_job.wrap.break_anywhere = true;
-                                            let galley = p.layout_job(name_job);
-                                            let clipped_p = p.with_clip_rect(tile_rect.shrink(4.0));
-                                            clipped_p.galley(
-                                                egui::pos2(
-                                                    (tile_rect.center().x
-                                                        - galley.size().x * 0.5)
-                                                        .max(tile_rect.left() + 6.0),
-                                                    tile_rect.bottom() - galley.size().y - 6.0,
-                                                ),
-                                                galley,
-                                                base_color,
-                                            );
+                                            if !is_renaming_this {
+                                                let mut name_job = highlighted_name_job(
+                                                    "",
+                                                    &entry.name,
+                                                    &active_filter,
+                                                    base_color,
+                                                    is_selected,
+                                                    pal,
+                                                );
+                                                name_job.wrap.max_width =
+                                                    (tile_rect.width() - 12.0).max(24.0);
+                                                name_job.wrap.max_rows = 2;
+                                                name_job.wrap.break_anywhere = true;
+                                                let galley = p.layout_job(name_job);
+                                                let clipped_p = p.with_clip_rect(tile_rect.shrink(4.0));
+                                                clipped_p.galley(
+                                                    egui::pos2(
+                                                        (tile_rect.center().x
+                                                            - galley.size().x * 0.5)
+                                                            .max(tile_rect.left() + 6.0),
+                                                        tile_rect.bottom() - galley.size().y - 6.0,
+                                                    ),
+                                                    galley,
+                                                    base_color,
+                                                );
+                                            }
                                         }
 
                                         if let Some((badge, color, _tip)) =
@@ -4815,6 +4927,35 @@ impl FileManagerApp {
                                             stroke,
                                             egui::StrokeKind::Inside,
                                         );
+
+                                        if let Some(rename) = self
+                                            .inline_rename
+                                            .as_mut()
+                                            .filter(|r| r.target == entry.path)
+                                        {
+                                            let edit_rect = egui::Rect::from_min_max(
+                                                egui::pos2(
+                                                    tile_rect.left() + 4.0,
+                                                    tile_rect.bottom() - 26.0,
+                                                ),
+                                                egui::pos2(
+                                                    tile_rect.right() - 4.0,
+                                                    tile_rect.bottom() - 4.0,
+                                                ),
+                                            );
+                                            ui.scope_builder(
+                                                egui::UiBuilder::new().max_rect(edit_rect),
+                                                |ui| {
+                                                    show_inline_rename_edit(
+                                                        ui,
+                                                        rename,
+                                                        entry.is_dir,
+                                                        edit_rect.width(),
+                                                        actions,
+                                                    );
+                                                },
+                                            );
+                                        }
 
                                         row_rects.push((entry.path.clone(), tile_rect));
 
@@ -5015,9 +5156,27 @@ impl FileManagerApp {
                                                     )
                                                     .on_hover_text("Favorite (pinned to top)");
                                                 }
-                                                ui.add(
-                                                    egui::Label::new(name_job).truncate(),
-                                                );
+                                                if let Some(rename) = self
+                                                    .inline_rename
+                                                    .as_mut()
+                                                    .filter(|r| r.target == entry.path)
+                                                {
+                                                    ui.label(
+                                                        egui::RichText::new(icon).size(13.0),
+                                                    );
+                                                    let avail = ui.available_width().max(60.0);
+                                                    show_inline_rename_edit(
+                                                        ui,
+                                                        rename,
+                                                        entry.is_dir,
+                                                        avail,
+                                                        actions,
+                                                    );
+                                                } else {
+                                                    ui.add(
+                                                        egui::Label::new(name_job).truncate(),
+                                                    );
+                                                }
                                             },
                                         );
                                         ui.add_space(6.0);
@@ -5055,10 +5214,18 @@ impl FileManagerApp {
                                     });
                                 });
 
+                            let is_renaming_this = self
+                                .inline_rename
+                                .as_ref()
+                                .is_some_and(|r| r.target == entry.path);
                             let row_resp = ui.interact(
                                 frame_inner.response.rect,
                                 row_id,
-                                egui::Sense::click_and_drag(),
+                                if is_renaming_this {
+                                    egui::Sense::hover()
+                                } else {
+                                    egui::Sense::click_and_drag()
+                                },
                             );
                             row_rects.push((entry.path.clone(), frame_inner.response.rect));
 
@@ -5285,7 +5452,10 @@ impl FileManagerApp {
                                         self.reload_active_tab();
                                         self.set_status(format!("Created folder '{input}'"), false);
                                     }
-                                    Err(e) => self.set_status(e, true),
+                                    Err(e) => {
+                            self.reload_active_tab();
+                            self.set_status(e, true);
+                        }
                                 }
                                 keep_open = false;
                             }
@@ -5314,7 +5484,10 @@ impl FileManagerApp {
                                         self.reload_active_tab();
                                         self.set_status(format!("Created file '{input}'"), false);
                                     }
-                                    Err(e) => self.set_status(e, true),
+                                    Err(e) => {
+                            self.reload_active_tab();
+                            self.set_status(e, true);
+                        }
                                 }
                                 keep_open = false;
                             }
@@ -5324,67 +5497,19 @@ impl FileManagerApp {
                         });
                     });
             }
-            ActiveModal::Rename { target, input } => {
-                egui::Window::new("Rename")
-                    .collapsible(false)
-                    .resizable(false)
-                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                    .show(ctx, |ui| {
-                        ui.label("New name:");
-                        let resp = ui.text_edit_singleline(input);
-                        resp.request_focus();
-                        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
-
-                        ui.horizontal(|ui| {
-                            if ui.button("Rename").clicked() || enter {
-                                let orig = target.clone();
-                                match fs_ops::rename_item(target, input) {
-                                    Ok(new_path) => {
-                                        let tab = &mut self.tabs[self.active_tab];
-                                        tab.selected.clear();
-                                        tab.selected.insert(new_path.clone());
-                                        if self.favorites.remove(&orig) {
-                                            self.favorites.insert(new_path.clone());
-                                            self.save_session();
-                                        }
-                                        let msg = format!("Renamed to '{input}'");
-                                        self.undo_stack.push(UndoEntry {
-                                            label: msg.clone(),
-                                            action: UndoAction::Rename {
-                                                from: orig,
-                                                to: new_path,
-                                            },
-                                            created_at: std::time::Instant::now(),
-                                        });
-                                        self.show_undo_toast = true;
-                                        self.reload_active_tab();
-                                        self.set_status(msg, false);
-                                    }
-                                    Err(e) => self.set_status(e, true),
-                                }
-                                keep_open = false;
-                            }
-                            if ui.button("Cancel").clicked() || esc {
-                                keep_open = false;
-                            }
-                        });
-                    });
-            }
-            ActiveModal::ReplaceConfirm { kind, conflicts } => {
+            ActiveModal::ReplaceConfirm {
+                archive,
+                into_subfolder,
+                conflicts,
+            } => {
                 let mut choice: Option<bool> = None;
                 egui::Window::new("Replace Existing Items?")
                     .collapsible(false)
                     .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                     .show(ctx, |ui| {
-                        let op_label = match kind {
-                            ReplaceKind::Transfer { is_move: true, .. } => "move",
-                            ReplaceKind::Transfer { is_move: false, .. } => "copy",
-                            ReplaceKind::Extract { .. } => "extract",
-                        };
                         ui.label(format!(
-                            "{} item(s) already exist in the destination ({op_label}):",
+                            "{} item(s) already exist in the destination (extract):",
                             conflicts.len()
                         ));
                         ui.add_space(4.0);
@@ -5417,34 +5542,12 @@ impl FileManagerApp {
                         });
                     });
                 if let Some(replace) = choice {
-                    match kind {
-                        ReplaceKind::Transfer {
-                            is_move,
-                            clear_clipboard,
-                            sources,
-                            dest_dir,
-                        } => {
-                            self.execute_transfer(
-                                ctx,
-                                *is_move,
-                                *clear_clipboard,
-                                sources.clone(),
-                                dest_dir.clone(),
-                                Some(replace),
-                            );
-                        }
-                        ReplaceKind::Extract {
-                            archive,
-                            into_subfolder,
-                        } => {
-                            self.start_extract(
-                                ctx,
-                                archive.clone(),
-                                *into_subfolder,
-                                Some(replace),
-                            );
-                        }
-                    }
+                    self.start_extract(
+                        ctx,
+                        archive.clone(),
+                        *into_subfolder,
+                        Some(replace),
+                    );
                 }
             }
             ActiveModal::ExtractPrompt { archive, pos } => {
@@ -5828,7 +5931,10 @@ impl eframe::App for FileManagerApp {
                             self.reload_active_tab();
                             self.set_status(msg, false);
                         }
-                        Err(e) => self.set_status(e, true),
+                        Err(e) => {
+                            self.reload_active_tab();
+                            self.set_status(e, true);
+                        }
                     }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -5891,9 +5997,15 @@ impl eframe::App for FileManagerApp {
                             Ok(()) => {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                             }
-                            Err(e) => self.set_status(e, true),
+                            Err(e) => {
+                            self.reload_active_tab();
+                            self.set_status(e, true);
+                        }
                         },
-                        Err(e) => self.set_status(e, true),
+                        Err(e) => {
+                            self.reload_active_tab();
+                            self.set_status(e, true);
+                        }
                     }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -5946,7 +6058,10 @@ impl eframe::App for FileManagerApp {
                                 );
                             }
                         }
-                        Err(e) => self.set_status(e, true),
+                        Err(e) => {
+                            self.reload_active_tab();
+                            self.set_status(e, true);
+                        }
                     }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
