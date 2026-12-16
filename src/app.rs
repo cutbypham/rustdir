@@ -1313,6 +1313,8 @@ pub struct FileManagerApp {
     closed_tabs: Vec<(PathBuf, bool)>,
 
     drives: Vec<DriveInfo>,
+    drives_rx: Receiver<Vec<DriveInfo>>,
+    drive_watch_stop: Arc<AtomicBool>,
     show_hidden: bool,
     sort_by: SortBy,
     sort_order: SortOrder,
@@ -1365,7 +1367,6 @@ pub struct FileManagerApp {
 
     last_auto_check: std::time::Instant,
     last_dir_mtime: Option<std::time::SystemTime>,
-    last_drives_mask: u32,
     archive_rx: Option<Receiver<Result<ArchiveJobResult, String>>>,
     extract_queue: std::collections::VecDeque<(PathBuf, bool)>,
     transfer_rx: Option<Receiver<Result<TransferJobResult, String>>>,
@@ -1405,6 +1406,29 @@ impl FileManagerApp {
         let active_tab = session.active_tab;
         let next_tab_id = tabs.iter().map(|t| t.id).max().unwrap_or(0) + 1;
         let initial_path = tabs[active_tab].current_path.clone();
+        let initial_drive_mask = fs_ops::drives_bitmask();
+        let initial_drives = fs_ops::list_drives();
+        let drive_watch_stop = Arc::new(AtomicBool::new(false));
+        let watcher_stop = Arc::clone(&drive_watch_stop);
+        let watcher_ctx = cc.egui_ctx.clone();
+        let (drive_tx, drives_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut last_mask = initial_drive_mask;
+            while !watcher_stop.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                if watcher_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mask = fs_ops::drives_bitmask();
+                if mask != last_mask {
+                    last_mask = mask;
+                    if drive_tx.send(fs_ops::list_drives()).is_err() {
+                        break;
+                    }
+                    watcher_ctx.request_repaint();
+                }
+            }
+        });
         let (init_sort_by, init_sort_order) = session
             .path_sorts
             .get(&initial_path)
@@ -1515,7 +1539,9 @@ impl FileManagerApp {
             tabs,
             active_tab,
             next_tab_id,
-            drives: fs_ops::list_drives(),
+            drives: initial_drives,
+            drives_rx,
+            drive_watch_stop,
             show_hidden: false,
             sort_by: init_sort_by,
             sort_order: init_sort_order,
@@ -1561,7 +1587,6 @@ impl FileManagerApp {
             last_auto_check: std::time::Instant::now(),
             last_dir_mtime: None,
             closed_tabs: Vec::new(),
-            last_drives_mask: fs_ops::drives_bitmask(),
             archive_rx: None,
             extract_queue: std::collections::VecDeque::new(),
             transfer_rx: None,
@@ -2006,7 +2031,6 @@ impl FileManagerApp {
     }
 
     fn refresh_all(&mut self) {
-        self.last_drives_mask = fs_ops::drives_bitmask();
         self.drives = fs_ops::list_drives();
         self.dir_size_queue.clear();
         self.folder_sizes.clear();
@@ -5852,6 +5876,7 @@ impl FileManagerApp {
 
 impl Drop for FileManagerApp {
     fn drop(&mut self) {
+        self.drive_watch_stop.store(true, Ordering::Relaxed);
         self.dir_size_queue.close();
         self.thumb_queue.close();
     }
@@ -5859,6 +5884,7 @@ impl Drop for FileManagerApp {
 
 impl eframe::App for FileManagerApp {
     fn on_exit(&mut self) {
+        self.drive_watch_stop.store(true, Ordering::Relaxed);
         self.dir_size_queue.close();
         self.thumb_queue.close();
         self.save_session();
@@ -5866,6 +5892,9 @@ impl eframe::App for FileManagerApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        while let Ok(drives) = self.drives_rx.try_recv() {
+            self.drives = drives;
+        }
 
         // Track user's window maximized / size / position preferences
         ctx.input(|i| {
@@ -6089,11 +6118,6 @@ impl eframe::App for FileManagerApp {
             && self.last_auto_check.elapsed() >= std::time::Duration::from_secs(1)
         {
             self.last_auto_check = std::time::Instant::now();
-            let drive_mask = fs_ops::drives_bitmask();
-            if drive_mask != self.last_drives_mask {
-                self.last_drives_mask = drive_mask;
-                self.drives = fs_ops::list_drives();
-            }
             let cur_mtime = std::fs::metadata(&self.tab().current_path)
                 .and_then(|m| m.modified())
                 .ok();

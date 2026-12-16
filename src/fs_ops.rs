@@ -326,6 +326,7 @@ pub fn search_dir_recursive_cancel<F: Fn() -> bool>(
         display_name_lower: String,
         path: PathBuf,
         metadata: Option<fs::Metadata>,
+        order: usize,
     }
     let mut matched: Vec<Candidate> = Vec::new();
 
@@ -391,6 +392,7 @@ pub fn search_dir_recursive_cancel<F: Fn() -> bool>(
                     display_name_lower,
                     path: entry_path,
                     metadata,
+                    order: visited,
                 });
             }
         }
@@ -400,13 +402,21 @@ pub fn search_dir_recursive_cancel<F: Fn() -> bool>(
         return Vec::new();
     }
 
-    matched.sort_by(|a, b| {
+    let compare_candidates = |a: &Candidate, b: &Candidate| {
         b.score
             .cmp(&a.score)
             .then_with(|| b.is_dir.cmp(&a.is_dir))
             .then_with(|| a.display_name_lower.cmp(&b.display_name_lower))
-    });
-    matched.truncate(max_results);
+            // Preserve the old stable-sort order when all visible sort keys tie.
+            .then_with(|| a.order.cmp(&b.order))
+    };
+    if matched.len() > max_results {
+        // Partition around the result limit so large searches only sort the
+        // matches that will actually be shown.
+        matched.select_nth_unstable_by(max_results, compare_candidates);
+        matched.truncate(max_results);
+    }
+    matched.sort_unstable_by(compare_candidates);
 
     let root_is_gdrive = is_google_drive_path(root);
     let mut results = Vec::with_capacity(matched.len());
