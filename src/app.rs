@@ -1345,6 +1345,7 @@ pub struct FileManagerApp {
     thumb_queue: Arc<WorkStack<PathBuf>>,
     thumb_rx: Receiver<(PathBuf, egui::ColorImage)>,
     egui_ctx: egui::Context,
+    session_save_due: std::cell::Cell<Option<std::time::Instant>>,
     view_mode: ActiveViewMode,
 
     tabs_width: f32,
@@ -1567,6 +1568,7 @@ impl FileManagerApp {
             thumb_queue,
             thumb_rx,
             egui_ctx: cc.egui_ctx.clone(),
+            session_save_due: std::cell::Cell::new(None),
             view_mode: init_view_mode,
             tabs_width: session.tabs_width,
             pinned_height: session.pinned_height,
@@ -1616,7 +1618,7 @@ impl FileManagerApp {
         &mut self.tabs[self.active_tab]
     }
 
-    fn save_session(&self) {
+    fn write_session(&self) {
         if let Some(path) = session_file_path() {
             save_session_to(
                 &path,
@@ -1632,6 +1634,18 @@ impl FileManagerApp {
                 &self.path_views,
                 &self.favorites,
             );
+        }
+    }
+
+    fn save_session(&self) {
+        self.session_save_due.set(Some(std::time::Instant::now() + std::time::Duration::from_millis(200)));
+        self.egui_ctx.request_repaint_after(std::time::Duration::from_millis(200));
+    }
+
+    fn flush_session_if_due(&self) {
+        if self.session_save_due.get().is_some_and(|due| std::time::Instant::now() >= due) {
+            self.session_save_due.set(None);
+            self.write_session();
         }
     }
 
@@ -1679,7 +1693,7 @@ impl FileManagerApp {
         self.editing_path = false;
         self.path_input = self.tab().current_path.to_string_lossy().to_string();
         self.reload_active_tab();
-        self.save_session();
+        self.write_session();
     }
 
     fn close_tab(&mut self, idx: usize, allow_pinned: bool) {
@@ -5894,6 +5908,7 @@ impl eframe::App for FileManagerApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.flush_session_if_due();
         while let Ok(drives) = self.drives_rx.try_recv() {
             self.drives = drives;
         }
