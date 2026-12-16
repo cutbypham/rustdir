@@ -2614,7 +2614,7 @@ impl FileManagerApp {
         let mut filter_modified = false;
         let mut thumb_zoom_delta = 0.0f32;
 
-        ctx.input(|i| {
+        ctx.input_mut(|i| {
             let ctrl = i.modifiers.ctrl || i.modifiers.command;
             holding_ctrl_w = ctrl && !i.modifiers.alt && i.key_down(egui::Key::W);
 
@@ -2622,6 +2622,7 @@ impl FileManagerApp {
                 actions.push(PendingAction::Refresh);
             }
             if ctrl && i.key_pressed(egui::Key::T) {
+                i.consume_key(i.modifiers, egui::Key::T);
                 if i.modifiers.shift {
                     reopen_closed = true;
                 } else {
@@ -2629,6 +2630,7 @@ impl FileManagerApp {
                 }
             }
             if ctrl && i.key_pressed(egui::Key::W) {
+                i.consume_key(i.modifiers, egui::Key::W);
                 close_active = true;
             }
             if !ctrl && i.modifiers.alt && i.key_pressed(egui::Key::S) {
