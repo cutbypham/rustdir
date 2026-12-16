@@ -1765,6 +1765,7 @@ impl FileManagerApp {
             self.active_tab = idx;
             self.editing_path = false;
             self.path_input = self.tab().current_path.to_string_lossy().to_string();
+            self.apply_sort_for_current_path();
             self.save_session();
         }
     }
