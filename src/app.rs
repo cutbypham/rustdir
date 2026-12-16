@@ -6086,7 +6086,7 @@ impl eframe::App for FileManagerApp {
         // Fast lazy auto-refresh when files are added/removed/renamed externally
         if !self.tab().recursive_search
             && self.modal.is_none()
-            && self.last_auto_check.elapsed() >= std::time::Duration::from_millis(250)
+            && self.last_auto_check.elapsed() >= std::time::Duration::from_secs(1)
         {
             self.last_auto_check = std::time::Instant::now();
             let drive_mask = fs_ops::drives_bitmask();
@@ -6115,7 +6115,7 @@ impl eframe::App for FileManagerApp {
                 self.reload_active_tab_filter_only();
             }
         }
-        ctx.request_repaint_after(std::time::Duration::from_millis(300));
+        ctx.request_repaint_after(std::time::Duration::from_secs(1));
 
         let mut completed_search = None;
         if let Some(rx) = &self.search_rx {
