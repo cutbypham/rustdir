@@ -626,6 +626,7 @@ fn sort_to_str(by: SortBy, order: SortOrder) -> (&'static str, &'static str) {
         SortBy::Name => "name",
         SortBy::Size => "size",
         SortBy::Modified => "modified",
+        SortBy::Created => "created",
     };
     let o = match order {
         SortOrder::Asc => "asc",
@@ -639,6 +640,7 @@ fn str_to_sort(by: &str, order: &str) -> Option<(SortBy, SortOrder)> {
         "name" => SortBy::Name,
         "size" => SortBy::Size,
         "modified" => SortBy::Modified,
+        "created" => SortBy::Created,
         _ => return None,
     };
     let o = match order.trim() {
@@ -4585,6 +4587,7 @@ impl FileManagerApp {
                         for (label, col) in [
                             ("Name", SortBy::Name),
                             ("Modified", SortBy::Modified),
+                            ("Created", SortBy::Created),
                             ("Size", SortBy::Size),
                         ] {
                             let text = sort_label(self.sort_by, self.sort_order, label, col);

@@ -54,6 +54,7 @@ pub struct FileEntry {
     pub is_hidden: bool,
     pub size: u64,
     pub size_str: String,
+    pub created: Option<DateTime<Local>>,
     pub modified: Option<DateTime<Local>>,
     pub modified_str: String,
     pub extension: String,
@@ -83,6 +84,7 @@ pub enum SortBy {
     Name,
     Size,
     Modified,
+    Created,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -440,6 +442,7 @@ pub fn search_dir_recursive_cancel<F: Fn() -> bool>(
             format_size(size)
         };
         let modified = metadata.modified().ok().map(DateTime::<Local>::from);
+        let created = metadata.created().ok().map(DateTime::<Local>::from);
         let modified_str = format_modified(modified);
         let extension = if c.is_dir {
             String::new()
@@ -460,6 +463,7 @@ pub fn search_dir_recursive_cancel<F: Fn() -> bool>(
             is_hidden,
             size,
             size_str,
+            created,
             modified,
             modified_str,
             extension,
@@ -787,6 +791,7 @@ pub fn read_dir_entries(
             format_size(size)
         };
         let modified = metadata.modified().ok().map(DateTime::<Local>::from);
+        let created = metadata.created().ok().map(DateTime::<Local>::from);
         let modified_str = format_modified(modified);
         let extension = if is_dir {
             String::new()
@@ -809,6 +814,7 @@ pub fn read_dir_entries(
                 is_hidden,
                 size,
                 size_str,
+                created,
                 modified,
                 modified_str,
                 extension,
@@ -859,6 +865,7 @@ fn compare_entries(
         SortBy::Name => a.name_lower.cmp(&b.name_lower),
         SortBy::Size => entry_size(a).cmp(&entry_size(b)),
         SortBy::Modified => a.modified.cmp(&b.modified),
+        SortBy::Created => a.created.cmp(&b.created),
     };
     let ord = match sort_order {
         SortOrder::Asc => ord,
