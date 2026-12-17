@@ -1662,6 +1662,11 @@ impl FileManagerApp {
             .path_views
             .get(cur)
             .copied()
+            .or_else(|| {
+                cur.ancestors()
+                    .skip(1)
+                    .find_map(|ancestor| self.path_views.get(ancestor).copied())
+            })
             .unwrap_or(ActiveViewMode::Details);
         self.sort_by = by;
         self.sort_order = ord;
