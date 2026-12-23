@@ -1735,71 +1735,6 @@ fn run_7z_with_progress(
     Ok(())
 }
 
-fn run_tar_with_progress(
-    mut cmd: std::process::Command,
-    label: &str,
-    total: usize,
-    progress_tx: Option<&std::sync::mpsc::Sender<TaskProgress>>,
-    fallback_err: &str,
-) -> Result<(), String> {
-    use std::io::{BufRead, BufReader};
-    use std::process::Stdio;
-
-    cmd.stdout(Stdio::null()).stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to run tar: {e}"))?;
-
-    let mut done = 0usize;
-    let mut last_lines = Vec::new();
-    if let Some(stderr) = child.stderr.take() {
-        let reader = BufReader::new(stderr);
-        for line in reader.lines().map_while(Result::ok) {
-            let trimmed = line.trim().to_string();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if last_lines.len() >= 4 {
-                last_lines.remove(0);
-            }
-            last_lines.push(trimmed.clone());
-
-            let item = trimmed
-                .strip_prefix("a ")
-                .or_else(|| trimmed.strip_prefix("x "))
-                .unwrap_or(&trimmed)
-                .to_string();
-            done += 1;
-            if let Some(tx) = progress_tx {
-                let _ = tx.send(TaskProgress {
-                    label: label.to_string(),
-                    done,
-                    total: total.max(done),
-                    current_item: item,
-                });
-            }
-        }
-    }
-
-    let status = child
-        .wait()
-        .map_err(|e| format!("Failed waiting for tar: {e}"))?;
-    if !status.success() {
-        let err = last_lines.join(" | ");
-        return Err(if err.is_empty() {
-            fallback_err.to_string()
-        } else {
-            format!("{fallback_err}: {err}")
-        });
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 pub fn compress_to_zip(sources: &[PathBuf]) -> Result<PathBuf, String> {
     compress_to_zip_with_progress(sources, None, None)
@@ -1850,28 +1785,15 @@ pub fn compress_to_zip_with_progress(
 
     let out_dir = dest_dir.unwrap_or(parent);
     let dest_zip = unique_dest_path(out_dir, &format!("{stem}.zip"));
-    if let Some(seven_z) = find_7z_exe() {
-        let mut cmd = std::process::Command::new(seven_z);
-        cmd.args(["a", "-tzip", "-y", "-mmt=on", "-bb1"])
-            .arg(&dest_zip);
-        for src in sources {
-            cmd.arg(src);
-        }
-        run_7z_with_progress(cmd, "Zipping", total, progress_tx, "Failed to compress to ZIP")?;
-    } else {
-        let mut cmd = std::process::Command::new("tar");
-        cmd.arg("-a").arg("-c").arg("-v").arg("-f").arg(&dest_zip);
-        for src in sources {
-            let Some(src_parent) = src.parent() else {
-                continue;
-            };
-            let Some(name) = src.file_name() else {
-                continue;
-            };
-            cmd.arg("-C").arg(src_parent).arg(name);
-        }
-        run_tar_with_progress(cmd, "Zipping", total, progress_tx, "Failed to compress to ZIP")?;
+    let seven_z = find_7z_exe()
+        .ok_or_else(|| "7-Zip (7z.exe) was not found. Please install 7-Zip.".to_string())?;
+    let mut cmd = std::process::Command::new(seven_z);
+    cmd.args(["a", "-tzip", "-y", "-mmt=on", "-bb1"])
+        .arg(&dest_zip);
+    for src in sources {
+        cmd.arg(src);
     }
+    run_7z_with_progress(cmd, "Zipping", total, progress_tx, "Failed to compress to ZIP")?;
     Ok(dest_zip)
 }
 
@@ -1979,28 +1901,11 @@ fn parse_7z_slt_entries(stdout: &[u8]) -> Vec<(String, bool)> {
 }
 
 fn list_archive_raw(archive: &Path) -> Vec<String> {
-    if let Some(seven_z) = find_7z_exe() {
-        let mut cmd = std::process::Command::new(seven_z);
-        cmd.args(["l", "-slt", "-ba"]).arg(archive);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
-        let Ok(out) = cmd.output() else {
-            return Vec::new();
-        };
-        if !out.status.success() {
-            return Vec::new();
-        }
-        return parse_7z_slt_entries(&out.stdout)
-            .into_iter()
-            .map(|(p, _)| p)
-            .collect();
-    }
-
-    let mut cmd = std::process::Command::new("tar");
-    cmd.arg("-tf").arg(archive);
+    let Some(seven_z) = find_7z_exe() else {
+        return Vec::new();
+    };
+    let mut cmd = std::process::Command::new(seven_z);
+    cmd.args(["l", "-slt", "-ba"]).arg(archive);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -2012,38 +1917,27 @@ fn list_archive_raw(archive: &Path) -> Vec<String> {
     if !out.status.success() {
         return Vec::new();
     }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
+    parse_7z_slt_entries(&out.stdout)
+        .into_iter()
+        .map(|(p, _)| p)
         .collect()
 }
 
-fn run_tar_extract(
+fn run_7z_extract(
     archive: &Path,
     dest_dir: &Path,
     total: usize,
     progress_tx: Option<&std::sync::mpsc::Sender<TaskProgress>>,
 ) -> Result<(), String> {
-    if let Some(seven_z) = find_7z_exe() {
-        let mut out_arg = std::ffi::OsString::from("-o");
-        out_arg.push(dest_dir.as_os_str());
-        let mut cmd = std::process::Command::new(seven_z);
-        cmd.args(["x", "-y", "-bb1", "-aoa"])
-            .arg(out_arg)
-            .arg(archive);
-        return run_7z_with_progress(
-            cmd,
-            "Unzipping",
-            total,
-            progress_tx,
-            "Failed to extract archive",
-        );
-    }
-
-    let mut cmd = std::process::Command::new("tar");
-    cmd.arg("-xvf").arg(archive).arg("-C").arg(dest_dir);
-    run_tar_with_progress(
+    let seven_z = find_7z_exe()
+        .ok_or_else(|| "7-Zip (7z.exe) was not found. Please install 7-Zip.".to_string())?;
+    let mut out_arg = std::ffi::OsString::from("-o");
+    out_arg.push(dest_dir.as_os_str());
+    let mut cmd = std::process::Command::new(seven_z);
+    cmd.args(["x", "-y", "-bb1", "-aoa"])
+        .arg(out_arg)
+        .arg(archive);
+    run_7z_with_progress(
         cmd,
         "Unzipping",
         total,
@@ -2068,53 +1962,30 @@ pub fn find_extract_conflicts(archive: &Path, into_subfolder: bool) -> Result<Ve
         return Ok(Vec::new());
     }
 
-    let raw_lines: Vec<String> = if let Some(seven_z) = find_7z_exe() {
-        let mut cmd = std::process::Command::new(seven_z);
-        cmd.args(["l", "-slt", "-ba"]).arg(archive);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
-        let out = cmd
-            .output()
-            .map_err(|e| format!("Failed to inspect archive: {e}"))?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(if err.is_empty() {
-                "Failed to inspect archive".to_string()
-            } else {
-                err
-            });
-        }
-        parse_7z_slt_entries(&out.stdout)
-            .into_iter()
-            .filter_map(|(p, is_dir)| if is_dir { None } else { Some(p) })
-            .collect()
-    } else {
-        let mut cmd = std::process::Command::new("tar");
-        cmd.arg("-tf").arg(archive);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
-        let out = cmd
-            .output()
-            .map_err(|e| format!("Failed to inspect archive: {e}"))?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(if err.is_empty() {
-                "Failed to inspect archive".to_string()
-            } else {
-                err
-            });
-        }
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .map(|l| l.to_string())
-            .collect()
-    };
+    let seven_z = find_7z_exe()
+        .ok_or_else(|| "7-Zip (7z.exe) was not found. Please install 7-Zip.".to_string())?;
+    let mut cmd = std::process::Command::new(seven_z);
+    cmd.args(["l", "-slt", "-ba"]).arg(archive);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Failed to inspect archive: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            "Failed to inspect archive".to_string()
+        } else {
+            err
+        });
+    }
+    let raw_lines: Vec<String> = parse_7z_slt_entries(&out.stdout)
+        .into_iter()
+        .filter_map(|(p, is_dir)| if is_dir { None } else { Some(p) })
+        .collect();
 
     let mut seen = std::collections::HashSet::new();
     let mut conflicts = Vec::new();
@@ -2189,7 +2060,7 @@ pub fn extract_archive_with_progress(
         let existed = dest_dir.exists();
         fs::create_dir_all(&dest_dir)
             .map_err(|e| format!("Failed to create extraction folder: {e}"))?;
-        run_tar_extract(archive, &dest_dir, total, progress_tx)?;
+        run_7z_extract(archive, &dest_dir, total, progress_tx)?;
         let created_paths = if existed {
             Vec::new()
         } else {
@@ -2208,7 +2079,7 @@ pub fn extract_archive_with_progress(
             .flatten()
             .map(|e| e.path())
             .collect();
-        run_tar_extract(archive, parent, total, progress_tx)?;
+        run_7z_extract(archive, parent, total, progress_tx)?;
         let created_paths = fs::read_dir(parent)
             .into_iter()
             .flatten()
@@ -2226,7 +2097,7 @@ pub fn extract_archive_with_progress(
     let tmp_dir = unique_dest_path(parent, ".rustdir_extract_tmp");
     fs::create_dir_all(&tmp_dir)
         .map_err(|e| format!("Failed to create temporary extract folder: {e}"))?;
-    if let Err(e) = run_tar_extract(archive, &tmp_dir, total, progress_tx) {
+    if let Err(e) = run_7z_extract(archive, &tmp_dir, total, progress_tx) {
         let _ = fs::remove_dir_all(&tmp_dir);
         return Err(e);
     }
