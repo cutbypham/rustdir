@@ -842,9 +842,9 @@ fn run_ffmpeg_thumbnail(path: &Path, seek: Option<&str>) -> Option<image::Dynami
         return None;
     }
     let mut cmd = std::process::Command::new("ffmpeg");
-    cmd.args(["-hide_banner", "-loglevel", "error"]);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-threads", "1"]);
     if let Some(s) = seek {
-        cmd.args(["-ss", s]);
+        cmd.args(["-noaccurate_seek", "-ss", s]);
     }
     cmd.arg("-i")
         .arg(path)
@@ -858,6 +858,8 @@ fn run_ffmpeg_thumbnail(path: &Path, seek: Option<&str>) -> Option<image::Dynami
             "image2pipe",
             "-vcodec",
             "png",
+            "-compression_level",
+            "0",
             "-",
         ]);
     #[cfg(windows)]
@@ -936,6 +938,136 @@ fn oriented_image_dimensions(path: &Path) -> Option<(u32, u32)> {
         Some((h, w))
     } else {
         Some((w, h))
+    }
+}
+
+const THUMB_CACHE_MAGIC: &[u8; 4] = b"RDT1";
+
+fn read_thumb_cache(cache_path: &Path) -> Option<egui::ColorImage> {
+    let bytes = std::fs::read(cache_path).ok()?;
+    if bytes.len() < 12 || &bytes[0..4] != THUMB_CACHE_MAGIC {
+        return None;
+    }
+    let w = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
+    let h = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
+    if w == 0 || h == 0 || w > 512 || h > 512 {
+        return None;
+    }
+    let expected = 12usize.checked_add(w.checked_mul(h)?.checked_mul(4)?)?;
+    if bytes.len() != expected {
+        return None;
+    }
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        [w, h],
+        &bytes[12..],
+    ))
+}
+
+fn write_thumb_cache(cache_path: &Path, img: &egui::ColorImage) {
+    let [w, h] = img.resolution();
+    let w = w as u32;
+    let h = h as u32;
+    let raw = img.as_raw();
+    let mut out = Vec::with_capacity(12 + raw.len());
+    out.extend_from_slice(THUMB_CACHE_MAGIC);
+    out.extend_from_slice(&w.to_le_bytes());
+    out.extend_from_slice(&h.to_le_bytes());
+    out.extend_from_slice(raw);
+    let _ = std::fs::write(cache_path, out);
+}
+
+#[cfg(windows)]
+fn load_shell_thumbnail(path: &Path, max_dim: i32) -> Option<egui::ColorImage> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Foundation::SIZE;
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC,
+        GetDIBits, GetObjectW, HGDIOBJ, ReleaseDC,
+    };
+    use windows::Win32::UI::Shell::{
+        IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_THUMBNAILONLY,
+    };
+    use windows::core::PCWSTR;
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    unsafe {
+        let factory: IShellItemImageFactory =
+            SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).ok()?;
+        let hbmp = factory
+            .GetImage(
+                SIZE {
+                    cx: max_dim,
+                    cy: max_dim,
+                },
+                SIIGBF_THUMBNAILONLY,
+            )
+            .ok()?;
+        if hbmp.is_invalid() {
+            return None;
+        }
+
+        let mut bm = BITMAP::default();
+        let got_obj = GetObjectW(
+            HGDIOBJ(hbmp.0),
+            std::mem::size_of::<BITMAP>() as i32,
+            Some((&mut bm as *mut BITMAP).cast()),
+        );
+        let w = bm.bmWidth;
+        let h = bm.bmHeight.abs();
+        if got_obj == 0 || w <= 0 || h <= 0 || w > 1024 || h > 1024 {
+            let _ = DeleteObject(HGDIOBJ(hbmp.0));
+            return None;
+        }
+
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+        let hdc = GetDC(None);
+        let lines = GetDIBits(
+            hdc,
+            hbmp,
+            0,
+            h as u32,
+            Some(buf.as_mut_ptr().cast()),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        );
+        let _ = ReleaseDC(None, hdc);
+        let _ = DeleteObject(HGDIOBJ(hbmp.0));
+
+        if lines == 0 {
+            return None;
+        }
+
+        // Convert BGRA -> RGBA and guard against GDI returning all-zero alpha on opaque bitmaps.
+        let mut any_nonzero_alpha = false;
+        for px in buf.chunks_exact_mut(4) {
+            px.swap(0, 2);
+            if px[3] != 0 {
+                any_nonzero_alpha = true;
+            }
+        }
+        if !any_nonzero_alpha {
+            for px in buf.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+        }
+
+        Some(egui::ColorImage::from_rgba_unmultiplied(
+            [w as usize, h as usize],
+            &buf,
+        ))
     }
 }
 
@@ -1471,12 +1603,24 @@ impl FileManagerApp {
 
         let thumb_queue = Arc::new(WorkStack::<PathBuf>::new());
         let (thumb_worker_tx, thumb_rx) = mpsc::channel::<(PathBuf, egui::ColorImage)>();
-        for _ in 0..2 {
+        let thumb_workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(4, 8);
+        for _ in 0..thumb_workers {
             let q = Arc::clone(&thumb_queue);
             let tx = thumb_worker_tx.clone();
             let cache_dir = thumb_cache_dir.clone();
             let ctx_rep = cc.egui_ctx.clone();
             std::thread::spawn(move || {
+                #[cfg(windows)]
+                let com_ok = unsafe {
+                    use windows::Win32::System::Com::{
+                        COINIT_DISABLE_OLE1DDE, COINIT_MULTITHREADED, CoInitializeEx,
+                    };
+                    CoInitializeEx(None, COINIT_MULTITHREADED | COINIT_DISABLE_OLE1DDE).is_ok()
+                };
+
                 let cache_path_for = |p: &Path| -> Option<PathBuf> {
                     let dir = cache_dir.as_ref()?;
                     let meta = std::fs::metadata(p).ok()?;
@@ -1487,7 +1631,7 @@ impl FileManagerApp {
                         .map(|d| d.as_secs())
                         .unwrap_or(0);
                     let mut h: u64 = 0xcbf29ce484222325;
-                    for &b in b"v2:" {
+                    for &b in b"v3:" {
                         h ^= b as u64;
                         h = h.wrapping_mul(0x100000001b3);
                     }
@@ -1503,35 +1647,46 @@ impl FileManagerApp {
                         h ^= b as u64;
                         h = h.wrapping_mul(0x100000001b3);
                     }
-                    Some(dir.join(format!("{h:016x}.png")))
+                    Some(dir.join(format!("{h:016x}.rgba")))
                 };
 
                 while let Some(path) = q.pop() {
                     let cache_path = cache_path_for(&path);
-                    let cached_img = cache_path
-                        .as_ref()
-                        .filter(|cp| cp.exists())
-                        .and_then(|cp| image::open(cp).ok());
-
-                    let dyn_img = if let Some(img) = cached_img {
-                        Some(img)
+                    let color_img = if let Some(cached) = cache_path.as_deref().and_then(read_thumb_cache) {
+                        Some(cached)
                     } else {
-                        let loaded = load_thumbnail_image(&path);
+                        #[cfg(windows)]
+                        let loaded = load_shell_thumbnail(&path, 280).or_else(|| {
+                            load_thumbnail_image(&path).map(|thumb| {
+                                let rgba = thumb.into_rgba8();
+                                let size = [rgba.width() as usize, rgba.height() as usize];
+                                egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())
+                            })
+                        });
+                        #[cfg(not(windows))]
+                        let loaded = load_thumbnail_image(&path).map(|thumb| {
+                            let rgba = thumb.into_rgba8();
+                            let size = [rgba.width() as usize, rgba.height() as usize];
+                            egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())
+                        });
                         if let (Some(img), Some(cp)) = (&loaded, &cache_path) {
-                            let _ = img.save(cp);
+                            write_thumb_cache(cp, img);
                         }
                         loaded
                     };
 
-                    if let Some(thumb) = dyn_img {
-                        let rgba = thumb.to_rgba8();
-                        let size = [rgba.width() as usize, rgba.height() as usize];
-                        let color_img =
-                            egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                    if let Some(color_img) = color_img {
                         if tx.send((path, color_img)).is_err() {
                             break;
                         }
                         ctx_rep.request_repaint();
+                    }
+                }
+
+                #[cfg(windows)]
+                if com_ok {
+                    unsafe {
+                        windows::Win32::System::Com::CoUninitialize();
                     }
                 }
             });
