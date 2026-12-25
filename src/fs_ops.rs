@@ -2282,7 +2282,13 @@ pub fn check_github_update(current_version: &str) -> Result<Option<UpdateInfo>, 
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $headers = @{ 'User-Agent' = 'rustdir-updater' }
-$rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/cutbypham/rustdir/releases/latest' -Headers $headers -TimeoutSec 12
+$uri = 'https://api.github.com/repos/cutbypham/rustdir/releases/latest'
+try {
+  $rel = Invoke-RestMethod -Uri $uri -Headers $headers -TimeoutSec 12
+} catch {
+  Start-Sleep -Milliseconds 1500
+  $rel = Invoke-RestMethod -Uri $uri -Headers $headers -TimeoutSec 12
+}
 $tag = [string]$rel.tag_name
 $asset = $rel.assets | Where-Object { $_.name -like '*-setup.exe' } | Select-Object -First 1
 if (-not $asset) { $asset = $rel.assets | Where-Object { $_.name -eq 'rustdir.exe' } | Select-Object -First 1 }
@@ -2305,11 +2311,24 @@ if ($asset) {
         .map_err(|e| format!("Failed to check for updates: {e}"))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if err.is_empty() {
-            "Failed to reach GitHub Releases".to_string()
+        let lower = err.to_ascii_lowercase();
+        let friendly = if lower.contains("(504)")
+            || lower.contains("gateway timeout")
+            || lower.contains("timed out")
+        {
+            "Update check timed out — try again later".to_string()
+        } else if lower.contains("(502)") || lower.contains("(503)") {
+            "GitHub is temporarily unavailable — try again later".to_string()
+        } else if lower.contains("(403)") || lower.contains("rate limit") {
+            "GitHub API rate limit reached — try again later".to_string()
+        } else if lower.contains("(404)") {
+            "No published release found".to_string()
+        } else if let Some(first_line) = err.lines().find(|l| !l.trim().is_empty()) {
+            format!("Update check failed: {}", first_line.trim())
         } else {
-            format!("Update check failed: {err}")
-        });
+            "Failed to reach GitHub Releases".to_string()
+        };
+        return Err(friendly);
     }
 
     let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
