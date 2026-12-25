@@ -1788,7 +1788,7 @@ pub fn compress_to_zip_with_progress(
     let seven_z = find_7z_exe()
         .ok_or_else(|| "7-Zip (7z.exe) was not found. Please install 7-Zip.".to_string())?;
     let mut cmd = std::process::Command::new(seven_z);
-    cmd.args(["a", "-tzip", "-y", "-mmt=on", "-bb1"])
+    cmd.args(["a", "-tzip", "-mx=0", "-y", "-mmt=on", "-bb1"])
         .arg(&dest_zip);
     for src in sources {
         cmd.arg(src);
@@ -2236,9 +2236,10 @@ pub fn open_in_terminal(path: &Path) {
         .spawn()
         .is_err()
     {
+        let escaped = dir.display().to_string().replace('\'', "''");
         let _ = std::process::Command::new("cmd")
             .args(["/C", "start", "powershell", "-NoExit", "-Command"])
-            .arg(format!("Set-Location '{}'", dir.display()))
+            .arg(format!("Set-Location -LiteralPath '{escaped}'"))
             .spawn();
     }
 }

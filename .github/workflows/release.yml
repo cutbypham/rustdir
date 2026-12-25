@@ -58,7 +58,7 @@ jobs:
           }
           $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "dev" }
           $ver = $tag.TrimStart('v')
-          if ($ver -notmatch '^\d+\.\d+\.\d+') { $ver = "0.2.0" }
+          if ($ver -notmatch '^\d+\.\d+\.\d+') { $ver = "0.3.60" }
           & $iscc "/DAppVersion=$ver" "installer.iss"
 
       - name: Upload Build Artifacts
