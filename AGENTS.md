@@ -44,7 +44,7 @@ Notes:
 
 ## Release / Ship
 
-When the user says **ship**:
+When the user says **ship** (always do all three: bump version, push to GitHub, and update the local app):
 1. Bump the patch version in `Cargo.toml` and run `cargo check --offline` and `cargo test --offline` (also updates `Cargo.lock`).
 2. Commit the release (`Release vX.Y.Z: ...`), create tag `vX.Y.Z`, and push both `HEAD` and the tag to `origin`.
 3. Build `cargo build --release --offline`, update the local executable at `$env:LOCALAPPDATA\Programs\RustDir\rustdir.exe` (stopping any running `rustdir` process first or renaming `rustdir.exe` to `rustdir.exe.old`), and relaunch `rustdir.exe`.

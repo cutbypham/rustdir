@@ -202,11 +202,29 @@ struct FileClipboard {
     paths: Vec<PathBuf>,
 }
 
+const PENDING_NEW_FOLDER_NAME: &str = "__rustdir_pending_new_folder__";
+
+fn unique_new_folder_name(parent: &std::path::Path) -> String {
+    let base = "New Folder";
+    if !parent.join(base).exists() {
+        return base.to_string();
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{base} ({n})");
+        if !parent.join(&candidate).exists() {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
 #[derive(Debug, Clone)]
 struct InlineRenameState {
     target: PathBuf,
     input: String,
     just_started: bool,
+    is_new_folder: bool,
 }
 
 fn stem_char_len(name: &str) -> usize {
@@ -265,7 +283,6 @@ fn show_inline_rename_edit(
 
 #[derive(Debug, Clone)]
 enum ActiveModal {
-    NewFolder { input: String },
     NewFile { input: String },
     ReplaceConfirm {
         archive: PathBuf,
@@ -1476,8 +1493,9 @@ pub struct FileManagerApp {
 
     thumb_cache: HashMap<PathBuf, egui::TextureHandle>,
     thumb_requested: HashMap<PathBuf, (u64, Option<i64>)>,
+    thumb_retry: HashMap<PathBuf, (u8, Option<std::time::Instant>)>,
     thumb_queue: Arc<WorkStack<PathBuf>>,
-    thumb_rx: Receiver<(PathBuf, egui::ColorImage)>,
+    thumb_rx: Receiver<(PathBuf, Option<egui::ColorImage>)>,
     egui_ctx: egui::Context,
     session_save_due: std::cell::Cell<Option<std::time::Instant>>,
     view_mode: ActiveViewMode,
@@ -1602,7 +1620,7 @@ impl FileManagerApp {
         }
 
         let thumb_queue = Arc::new(WorkStack::<PathBuf>::new());
-        let (thumb_worker_tx, thumb_rx) = mpsc::channel::<(PathBuf, egui::ColorImage)>();
+        let (thumb_worker_tx, thumb_rx) = mpsc::channel::<(PathBuf, Option<egui::ColorImage>)>();
         let thumb_workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
@@ -1675,12 +1693,10 @@ impl FileManagerApp {
                         loaded
                     };
 
-                    if let Some(color_img) = color_img {
-                        if tx.send((path, color_img)).is_err() {
-                            break;
-                        }
-                        ctx_rep.request_repaint();
+                    if tx.send((path, color_img)).is_err() {
+                        break;
                     }
+                    ctx_rep.request_repaint();
                 }
 
                 #[cfg(windows)]
@@ -1722,6 +1738,7 @@ impl FileManagerApp {
             dir_size_rx,
             thumb_cache: HashMap::new(),
             thumb_requested: HashMap::new(),
+            thumb_retry: HashMap::new(),
             thumb_queue,
             thumb_rx,
             egui_ctx: cc.egui_ctx.clone(),
@@ -2213,6 +2230,7 @@ impl FileManagerApp {
         self.folder_size_requested.clear();
         self.thumb_queue.clear();
         self.thumb_requested.clear();
+        self.thumb_retry.clear();
         self.reload_active_tab();
     }
 
@@ -2480,13 +2498,56 @@ impl FileManagerApp {
                     target,
                     input: name,
                     just_started: true,
+                    is_new_folder: false,
                 });
             }
             PendingAction::CancelRename => {
-                self.inline_rename = None;
+                if let Some(prev) = self.inline_rename.take()
+                    && prev.is_new_folder
+                {
+                    let tab = &mut self.tabs[self.active_tab];
+                    tab.selected.remove(&prev.target);
+                    if tab.last_clicked.as_ref() == Some(&prev.target) {
+                        tab.last_clicked = None;
+                    }
+                }
             }
             PendingAction::CommitRename { target, new_name } => {
+                let is_new_folder = self
+                    .inline_rename
+                    .as_ref()
+                    .is_some_and(|r| r.is_new_folder && r.target == target);
                 self.inline_rename = None;
+                if is_new_folder {
+                    let tab = &mut self.tabs[self.active_tab];
+                    tab.selected.remove(&target);
+                    if tab.last_clicked.as_ref() == Some(&target) {
+                        tab.last_clicked = None;
+                    }
+                    let trimmed = new_name.trim();
+                    if trimmed.is_empty() {
+                        return;
+                    }
+                    let parent = target
+                        .parent()
+                        .unwrap_or(&self.tabs[self.active_tab].current_path);
+                    match fs_ops::create_folder(parent, trimmed) {
+                        Ok(created_path) => {
+                            let tab = &mut self.tabs[self.active_tab];
+                            tab.selected.clear();
+                            tab.selected.insert(created_path.clone());
+                            tab.last_clicked = Some(created_path);
+                            self.scroll_to_selected = true;
+                            self.reload_active_tab();
+                            self.set_status(format!("Created folder '{trimmed}'"), false);
+                        }
+                        Err(e) => {
+                            self.reload_active_tab();
+                            self.set_status(e, true);
+                        }
+                    }
+                    return;
+                }
                 let orig_name = target
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -2523,8 +2584,19 @@ impl FileManagerApp {
                 }
             }
             PendingAction::StartNewFolder => {
-                self.modal = Some(ActiveModal::NewFolder {
-                    input: "New Folder".to_string(),
+                let cur_path = self.tab().current_path.clone();
+                let default_name = unique_new_folder_name(&cur_path);
+                let pending_path = cur_path.join(PENDING_NEW_FOLDER_NAME);
+                let tab = &mut self.tabs[self.active_tab];
+                tab.selected.clear();
+                tab.selected.insert(pending_path.clone());
+                tab.last_clicked = Some(pending_path.clone());
+                self.scroll_to_selected = true;
+                self.inline_rename = Some(InlineRenameState {
+                    target: pending_path,
+                    input: default_name,
+                    just_started: true,
+                    is_new_folder: true,
                 });
             }
             PendingAction::StartNewFile => {
@@ -4801,7 +4873,29 @@ impl FileManagerApp {
                 ui.add_space(2.0);
 
                 // Rows
-                let entries = std::sync::Arc::clone(&self.tab().entries);
+                let mut entries = std::sync::Arc::clone(&self.tab().entries);
+                if let Some(rename) = self.inline_rename.as_ref().filter(|r| r.is_new_folder) {
+                    let cur_path = &self.tab().current_path;
+                    if rename.target.parent() == Some(cur_path.as_path()) {
+                        let mut list = Vec::with_capacity(entries.len() + 1);
+                        list.push(FileEntry {
+                            name: rename.input.clone(),
+                            name_lower: rename.input.to_lowercase(),
+                            path: rename.target.clone(),
+                            is_dir: true,
+                            is_hidden: false,
+                            size: 0,
+                            size_str: String::new(),
+                            created: None,
+                            modified: None,
+                            modified_str: String::new(),
+                            extension: String::new(),
+                            sync_status: CloudSyncStatus::None,
+                        });
+                        list.extend(entries.iter().cloned());
+                        entries = std::sync::Arc::new(list);
+                    }
+                }
                 let active_filter = self.tab().filter.clone();
                 let last_clicked_path = self.tab().last_clicked.clone();
                 let mut row_rects: Vec<(PathBuf, egui::Rect)> = Vec::new();
@@ -4972,6 +5066,7 @@ impl FileManagerApp {
                                                 entry.modified.map(|m| m.timestamp_millis()),
                                             );
                                             if self.thumb_requested.get(&entry.path) != Some(&sig) {
+                                                self.thumb_retry.remove(&entry.path);
                                                 self.thumb_requested.insert(entry.path.clone(), sig);
                                                 new_thumbs.push(entry.path.clone());
                                             }
@@ -5284,7 +5379,13 @@ impl FileManagerApp {
                                 self.tabs[self.active_tab].selected.contains(&entry.path);
                             let icon = entry_icon(entry);
                             let mod_str: &str = &entry.modified_str;
-                            let size_cow: std::borrow::Cow<'_, str> = if entry.is_dir {
+                            let is_pending_new_folder = self
+                                .inline_rename
+                                .as_ref()
+                                .is_some_and(|r| r.is_new_folder && r.target == entry.path);
+                            let size_cow: std::borrow::Cow<'_, str> = if is_pending_new_folder {
+                                std::borrow::Cow::Borrowed("")
+                            } else if entry.is_dir {
                                 match self.folder_sizes.get(&entry.path) {
                                     Some(&s) => std::borrow::Cow::Owned(format_size(s)),
                                     None => std::borrow::Cow::Borrowed("..."),
@@ -5636,38 +5737,6 @@ impl FileManagerApp {
         let cur_path = self.tab().current_path.clone();
 
         match &mut modal {
-            ActiveModal::NewFolder { input } => {
-                egui::Window::new("New Folder")
-                    .collapsible(false)
-                    .resizable(false)
-                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                    .show(ctx, |ui| {
-                        ui.label("Folder name:");
-                        let resp = ui.text_edit_singleline(input);
-                        resp.request_focus();
-                        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
-
-                        ui.horizontal(|ui| {
-                            if ui.button("Create").clicked() || enter {
-                                match fs_ops::create_folder(&cur_path, input) {
-                                    Ok(_) => {
-                                        self.reload_active_tab();
-                                        self.set_status(format!("Created folder '{input}'"), false);
-                                    }
-                                    Err(e) => {
-                            self.reload_active_tab();
-                            self.set_status(e, true);
-                        }
-                                }
-                                keep_open = false;
-                            }
-                            if ui.button("Cancel").clicked() || esc {
-                                keep_open = false;
-                            }
-                        });
-                    });
-            }
             ActiveModal::NewFile { input } => {
                 egui::Window::new("New File")
                     .collapsible(false)
@@ -6283,13 +6352,51 @@ impl eframe::App for FileManagerApp {
                 }
             }
         }
-        while let Ok((path, color_img)) = self.thumb_rx.try_recv() {
-            let tex = ctx.load_texture(
-                path.to_string_lossy().as_ref(),
-                color_img,
-                egui::TextureOptions::LINEAR,
-            );
-            self.thumb_cache.insert(path, tex);
+        while let Ok((path, maybe_img)) = self.thumb_rx.try_recv() {
+            match maybe_img {
+                Some(color_img) => {
+                    let tex = ctx.load_texture(
+                        path.to_string_lossy().as_ref(),
+                        color_img,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.thumb_cache.insert(path.clone(), tex);
+                    self.thumb_retry.remove(&path);
+                }
+                None => {
+                    let entry = self.thumb_retry.entry(path).or_insert((0, None));
+                    if entry.0 < 5 {
+                        entry.0 += 1;
+                        let delay_ms = 750u64.saturating_mul(1u64 << (entry.0 - 1).min(3));
+                        entry.1 = Some(
+                            std::time::Instant::now()
+                                + std::time::Duration::from_millis(delay_ms),
+                        );
+                    }
+                }
+            }
+        }
+        if !self.thumb_retry.is_empty() {
+            let now = std::time::Instant::now();
+            let mut retry_paths = Vec::new();
+            let mut next_wait: Option<std::time::Duration> = None;
+            for (path, (_, next_at)) in self.thumb_retry.iter_mut() {
+                if let Some(when) = *next_at {
+                    if now >= when {
+                        *next_at = None;
+                        retry_paths.push(path.clone());
+                    } else {
+                        let rem = when.duration_since(now);
+                        next_wait = Some(next_wait.map_or(rem, |w| w.min(rem)));
+                    }
+                }
+            }
+            if !retry_paths.is_empty() {
+                self.thumb_queue.push_batch_lifo(retry_paths);
+            }
+            if let Some(wait) = next_wait {
+                ctx.request_repaint_after(wait.max(std::time::Duration::from_millis(100)));
+            }
         }
 
         // Fast lazy auto-refresh when files are added/removed/renamed externally
