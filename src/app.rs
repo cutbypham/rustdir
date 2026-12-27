@@ -2957,26 +2957,20 @@ impl FileManagerApp {
             }
 
             // Type-to-filter directly in the active panel (when no text box has focus).
-            // Don't activate when the first key is Space while the filter is empty.
-            if !ctrl && !i.modifiers.alt {
-                let filter_empty = self.tabs[self.active_tab].filter.is_empty();
-                let mut typed = String::new();
-                for ev in &i.events {
-                    if let egui::Event::Text(t) = ev {
-                        for ch in t.chars() {
-                            if !ch.is_control() && !(filter_empty && typed.is_empty() && ch == ' ')
-                            {
-                                typed.push(ch);
-                            }
-                        }
-                    }
-                }
-                if !typed.is_empty() {
-                    let tab = &mut self.tabs[self.active_tab];
+            // Process Backspace and Text/IME commit events in arrival order so IMEs like
+            // UniKey (which emit Backspace + replacement char in the same frame) decode
+            // Vietnamese correctly instead of popping the newly inserted character.
+            let (typed_modified, text_inserted, should_go_up) = apply_type_to_filter_events(
+                &mut self.tabs[self.active_tab].filter,
+                &i.events,
+                !ctrl && !i.modifiers.alt,
+            );
+            if typed_modified {
+                let tab = &mut self.tabs[self.active_tab];
+                if text_inserted || tab.filter.trim().is_empty() {
                     tab.recursive_search = false;
-                    tab.filter.push_str(&typed);
-                    filter_modified = true;
                 }
+                filter_modified = true;
             }
 
             if i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft) {
@@ -2991,17 +2985,8 @@ impl FileManagerApp {
                 tab.recursive_search = false;
                 filter_modified = true;
             }
-            if i.key_pressed(egui::Key::Backspace) {
-                if !self.tab().filter.is_empty() {
-                    let tab = &mut self.tabs[self.active_tab];
-                    tab.filter.pop();
-                    if tab.filter.trim().is_empty() {
-                        tab.recursive_search = false;
-                    }
-                    filter_modified = true;
-                } else {
-                    self.go_up();
-                }
+            if should_go_up {
+                self.go_up();
             }
             if ctrl && i.key_pressed(egui::Key::Z) && !self.undo_stack.is_empty() {
                 actions.push(PendingAction::Undo);
@@ -6971,6 +6956,64 @@ impl eframe::App for FileManagerApp {
     }
 }
 
+fn apply_type_to_filter_events(
+    filter: &mut String,
+    events: &[egui::Event],
+    allow_text: bool,
+) -> (bool, bool, bool) {
+    let has_text_event = allow_text
+        && events.iter().any(|ev| match ev {
+            egui::Event::Text(t) | egui::Event::Ime(egui::ImeEvent::Commit(t)) => {
+                t.chars().any(|ch| !ch.is_control())
+            }
+            _ => false,
+        });
+
+    let mut modified = false;
+    let mut text_inserted = false;
+    let mut go_up = false;
+
+    for ev in events {
+        match ev {
+            egui::Event::Key {
+                key: egui::Key::Backspace,
+                pressed: true,
+                modifiers,
+                ..
+            } => {
+                if !filter.is_empty() {
+                    filter.pop();
+                    modified = true;
+                } else if !has_text_event && !modifiers.ctrl && !modifiers.command && !modifiers.alt
+                {
+                    go_up = true;
+                }
+            }
+            egui::Event::Text(t) if allow_text => {
+                for ch in t.chars() {
+                    if !ch.is_control() && !(filter.is_empty() && ch == ' ') {
+                        filter.push(ch);
+                        modified = true;
+                        text_inserted = true;
+                    }
+                }
+            }
+            egui::Event::Ime(egui::ImeEvent::Commit(t)) if allow_text => {
+                for ch in t.chars() {
+                    if !ch.is_control() && !(filter.is_empty() && ch == ' ') {
+                        filter.push(ch);
+                        modified = true;
+                        text_inserted = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    (modified, text_inserted, go_up)
+}
+
 fn reorder_tabs_to_slot(
     tabs: &mut Vec<TabState>,
     active_tab: &mut usize,
@@ -7332,5 +7375,86 @@ bit_rate=192000
         assert!(bottom_px[0] > 180 && bottom_px[2] < 80, "expected red bottom pixel, got {bottom_px:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn backspace_event() -> egui::Event {
+        egui::Event::Key {
+            key: egui::Key::Backspace,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn test_type_to_filter_unikey_vietnamese_order() {
+        let mut filter = String::new();
+        // Type "c", "h", "a"
+        let (m, t, up) = apply_type_to_filter_events(
+            &mut filter,
+            &[
+                egui::Event::Text("c".into()),
+                egui::Event::Text("h".into()),
+                egui::Event::Text("a".into()),
+            ],
+            true,
+        );
+        assert!(m && t && !up);
+        assert_eq!(filter, "cha");
+
+        // UniKey sends Backspace + "â" in the same frame for second 'a'
+        let (m, t, up) = apply_type_to_filter_events(
+            &mut filter,
+            &[backspace_event(), egui::Event::Text("â".into())],
+            true,
+        );
+        assert!(m && t && !up);
+        assert_eq!(filter, "châ");
+
+        // UniKey sends Backspace + "ấ" in the same frame for 's'
+        let (m, t, up) = apply_type_to_filter_events(
+            &mut filter,
+            &[backspace_event(), egui::Event::Text("ấ".into())],
+            true,
+        );
+        assert!(m && t && !up);
+        assert_eq!(filter, "chấ");
+
+        // Type "t"
+        let (m, t, up) =
+            apply_type_to_filter_events(&mut filter, &[egui::Event::Text("t".into())], true);
+        assert!(m && t && !up);
+        assert_eq!(filter, "chất");
+    }
+
+    #[test]
+    fn test_type_to_filter_unikey_multi_backspace_and_go_up() {
+        let mut filter = "chat".to_string();
+        let (m, t, up) = apply_type_to_filter_events(
+            &mut filter,
+            &[
+                backspace_event(),
+                backspace_event(),
+                egui::Event::Text("ất".into()),
+            ],
+            true,
+        );
+        assert!(m && t && !up);
+        assert_eq!(filter, "chất");
+
+        // Backspace alone on empty filter triggers go_up
+        let mut empty = String::new();
+        let (m, t, up) = apply_type_to_filter_events(&mut empty, &[backspace_event()], true);
+        assert!(!m && !t && up);
+
+        // Backspace + replacement char on empty filter must NOT go_up
+        let (m, t, up) = apply_type_to_filter_events(
+            &mut empty,
+            &[backspace_event(), egui::Event::Text("â".into())],
+            true,
+        );
+        assert!(m && t && !up);
+        assert_eq!(empty, "â");
     }
 }
