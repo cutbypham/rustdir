@@ -959,6 +959,69 @@ fn oriented_image_dimensions(path: &Path) -> Option<(u32, u32)> {
 }
 
 const THUMB_CACHE_MAGIC: &[u8; 4] = b"RDT1";
+const MAX_MEM_THUMBS: usize = 512;
+const MEM_THUMB_EVICT_TARGET: usize = 448;
+const MAX_THUMBS_PER_FRAME: usize = 12;
+const MAX_DISK_THUMB_BYTES: u64 = 256 * 1024 * 1024;
+const DISK_THUMB_PRUNE_TARGET: u64 = 192 * 1024 * 1024;
+
+fn prune_thumb_disk_cache(dir: &Path, max_bytes: u64, target_bytes: u64) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut total: u64 = 0;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rgba") {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            if !meta.is_file() {
+                continue;
+            }
+            let len = meta.len();
+            let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            total = total.saturating_add(len);
+            files.push((path, len, modified));
+        }
+    }
+    if total <= max_bytes {
+        return;
+    }
+    files.sort_by_key(|(_, _, modified)| *modified);
+    for (path, len, _) in files {
+        if total <= target_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
+}
+
+fn evict_oldest_thumbs<V>(
+    cache: &mut HashMap<PathBuf, V>,
+    last_used: &mut HashMap<PathBuf, u64>,
+    requested: &mut HashMap<PathBuf, (u64, Option<i64>)>,
+    max_entries: usize,
+    target_entries: usize,
+) {
+    if cache.len() <= max_entries {
+        return;
+    }
+    let to_remove = cache.len().saturating_sub(target_entries);
+    let mut entries: Vec<(PathBuf, u64)> = cache
+        .keys()
+        .map(|k| (k.clone(), last_used.get(k).copied().unwrap_or(0)))
+        .collect();
+    entries.sort_by_key(|(_, tick)| *tick);
+    for (path, _) in entries.into_iter().take(to_remove) {
+        cache.remove(&path);
+        last_used.remove(&path);
+        requested.remove(&path);
+    }
+}
 
 fn read_thumb_cache(cache_path: &Path) -> Option<egui::ColorImage> {
     let bytes = std::fs::read(cache_path).ok()?;
@@ -1492,6 +1555,8 @@ pub struct FileManagerApp {
     dir_size_rx: Receiver<(PathBuf, u64)>,
 
     thumb_cache: HashMap<PathBuf, egui::TextureHandle>,
+    thumb_last_used: HashMap<PathBuf, u64>,
+    thumb_tick: u64,
     thumb_requested: HashMap<PathBuf, (u64, Option<i64>)>,
     thumb_retry: HashMap<PathBuf, (u8, Option<std::time::Instant>)>,
     thumb_queue: Arc<WorkStack<PathBuf>>,
@@ -1617,6 +1682,10 @@ impl FileManagerApp {
         let thumb_cache_dir = dirs::data_local_dir().map(|d| d.join("RustDir").join("thumbs"));
         if let Some(dir) = &thumb_cache_dir {
             let _ = std::fs::create_dir_all(dir);
+            let prune_dir = dir.clone();
+            std::thread::spawn(move || {
+                prune_thumb_disk_cache(&prune_dir, MAX_DISK_THUMB_BYTES, DISK_THUMB_PRUNE_TARGET);
+            });
         }
 
         let thumb_queue = Arc::new(WorkStack::<PathBuf>::new());
@@ -1737,6 +1806,8 @@ impl FileManagerApp {
             dir_size_queue,
             dir_size_rx,
             thumb_cache: HashMap::new(),
+            thumb_last_used: HashMap::new(),
+            thumb_tick: 0,
             thumb_requested: HashMap::new(),
             thumb_retry: HashMap::new(),
             thumb_queue,
@@ -5060,6 +5131,9 @@ impl FileManagerApp {
                                         let p = ui.painter();
 
                                         if let Some(tex) = self.thumb_cache.get(&entry.path) {
+                                            self.thumb_tick = self.thumb_tick.wrapping_add(1);
+                                            self.thumb_last_used
+                                                .insert(entry.path.clone(), self.thumb_tick);
                                             p.rect_filled(tile_rect, 6.0, pal.bg_surface);
                                             let tex_sz = tex.resolution_vec2();
                                             let scale = (tile_rect.width() / tex_sz.x)
@@ -6337,7 +6411,11 @@ impl eframe::App for FileManagerApp {
                 }
             }
         }
-        while let Ok((path, maybe_img)) = self.thumb_rx.try_recv() {
+        let mut uploaded_thumbs = 0usize;
+        while uploaded_thumbs < MAX_THUMBS_PER_FRAME {
+            let Ok((path, maybe_img)) = self.thumb_rx.try_recv() else {
+                break;
+            };
             match maybe_img {
                 Some(color_img) => {
                     let tex = ctx.load_texture(
@@ -6345,8 +6423,11 @@ impl eframe::App for FileManagerApp {
                         color_img,
                         egui::TextureOptions::LINEAR,
                     );
+                    self.thumb_tick = self.thumb_tick.wrapping_add(1);
                     self.thumb_cache.insert(path.clone(), tex);
+                    self.thumb_last_used.insert(path.clone(), self.thumb_tick);
                     self.thumb_retry.remove(&path);
+                    uploaded_thumbs += 1;
                 }
                 None => {
                     let entry = self.thumb_retry.entry(path).or_insert((0, None));
@@ -6361,6 +6442,16 @@ impl eframe::App for FileManagerApp {
                 }
             }
         }
+        if uploaded_thumbs >= MAX_THUMBS_PER_FRAME {
+            ctx.request_repaint();
+        }
+        evict_oldest_thumbs(
+            &mut self.thumb_cache,
+            &mut self.thumb_last_used,
+            &mut self.thumb_requested,
+            MAX_MEM_THUMBS,
+            MEM_THUMB_EVICT_TARGET,
+        );
         if !self.thumb_retry.is_empty() {
             let now = std::time::Instant::now();
             let mut retry_paths = Vec::new();
@@ -7456,5 +7547,53 @@ bit_rate=192000
         );
         assert!(m && t && !up);
         assert_eq!(empty, "â");
+    }
+
+    #[test]
+    fn test_evict_oldest_thumbs() {
+        let mut cache = HashMap::new();
+        let mut last_used = HashMap::new();
+        let mut requested = HashMap::new();
+        for i in 1..=5u64 {
+            let p = PathBuf::from(format!("img_{i}.png"));
+            cache.insert(p.clone(), i);
+            last_used.insert(p.clone(), i);
+            requested.insert(p, (i, None));
+        }
+        evict_oldest_thumbs(&mut cache, &mut last_used, &mut requested, 4, 2);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(last_used.len(), 2);
+        assert_eq!(requested.len(), 2);
+        assert!(cache.contains_key(&PathBuf::from("img_4.png")));
+        assert!(cache.contains_key(&PathBuf::from("img_5.png")));
+        assert!(!requested.contains_key(&PathBuf::from("img_1.png")));
+    }
+
+    #[test]
+    fn test_prune_thumb_disk_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustdir_prune_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.rgba");
+        let b = dir.join("b.rgba");
+        let c = dir.join("c.rgba");
+        std::fs::write(&a, vec![0u8; 100]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&b, vec![0u8; 100]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&c, vec![0u8; 100]).unwrap();
+
+        prune_thumb_disk_cache(&dir, 250, 150);
+        assert!(!a.exists(), "oldest file should be pruned");
+        assert!(!b.exists(), "second oldest file should be pruned to reach target 150");
+        assert!(c.exists(), "newest file should remain");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
