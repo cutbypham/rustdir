@@ -153,7 +153,7 @@ pub fn format_size(bytes: u64) -> String {
 
 #[cfg(windows)]
 pub fn drives_bitmask() -> u32 {
-    unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() }
+    unsafe { windows::Win32::Storage::FileSystem::GetLogicalDrives() }
 }
 
 #[cfg(not(windows))]
@@ -165,7 +165,8 @@ pub fn drives_bitmask() -> u32 {
 pub fn list_drives() -> Vec<DriveInfo> {
     use std::ffi::OsString;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
-    use windows_sys::Win32::Storage::FileSystem::{
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{
         GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
     };
 
@@ -190,7 +191,7 @@ pub fn list_drives() -> Vec<DriveInfo> {
             .chain(std::iter::once(0))
             .collect();
 
-        let kind = match unsafe { GetDriveTypeW(wide_root.as_ptr()) } {
+        let kind = match unsafe { GetDriveTypeW(PCWSTR(wide_root.as_ptr())) } {
             DRIVE_REMOVABLE => DriveKind::Removable,
             DRIVE_FIXED => DriveKind::Fixed,
             DRIVE_REMOTE => DriveKind::Network,
@@ -202,18 +203,17 @@ pub fn list_drives() -> Vec<DriveInfo> {
         let mut vol_name = [0u16; 260];
         let ok = unsafe {
             GetVolumeInformationW(
-                wide_root.as_ptr(),
-                vol_name.as_mut_ptr(),
-                vol_name.len() as u32,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                0,
+                PCWSTR(wide_root.as_ptr()),
+                Some(&mut vol_name),
+                None,
+                None,
+                None,
+                None,
             )
+            .is_ok()
         };
 
-        let (volume_name, label) = if ok != 0 {
+        let (volume_name, label) = if ok {
             let len = vol_name.iter().position(|&c| c == 0).unwrap_or(0);
             let name = OsString::from_wide(&vol_name[..len])
                 .to_string_lossy()
@@ -231,11 +231,11 @@ pub fn list_drives() -> Vec<DriveInfo> {
         let mut free_bytes: u64 = 0;
         let mut total_bytes: u64 = 0;
         unsafe {
-            GetDiskFreeSpaceExW(
-                wide_root.as_ptr(),
-                std::ptr::null_mut(),
-                &mut total_bytes,
-                &mut free_bytes,
+            let _ = GetDiskFreeSpaceExW(
+                PCWSTR(wide_root.as_ptr()),
+                None,
+                Some(&mut total_bytes),
+                Some(&mut free_bytes),
             );
         }
 
@@ -266,6 +266,143 @@ pub fn list_drives() -> Vec<DriveInfo> {
     }]
 }
 
+#[cfg(windows)]
+mod win_find {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::Path;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_ATTRIBUTE_SYSTEM, FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic,
+        FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, WIN32_FIND_DATAW,
+    };
+
+    pub struct RawEntry {
+        pub name: String,
+        pub attrs: u32,
+        pub size: u64,
+        pub created: Option<SystemTime>,
+        pub modified: Option<SystemTime>,
+    }
+
+    impl RawEntry {
+        #[inline]
+        pub fn is_dir(&self) -> bool {
+            (self.attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0
+        }
+
+        #[inline]
+        pub fn is_reparse_point(&self) -> bool {
+            (self.attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+        }
+
+        #[inline]
+        pub fn is_hidden(&self) -> bool {
+            (self.attrs & (FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0)) != 0
+                || self.name.starts_with('.')
+        }
+    }
+
+    #[inline]
+    pub fn filetime_to_system_time(ft: FILETIME) -> Option<SystemTime> {
+        const WINDOWS_TICK: u64 = 10_000_000;
+        const SEC_TO_UNIX_EPOCH: u64 = 11_644_473_600;
+        const EPOCH_OFFSET_TICKS: u64 = SEC_TO_UNIX_EPOCH * WINDOWS_TICK;
+        let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+        if ticks < EPOCH_OFFSET_TICKS {
+            return None;
+        }
+        let rel = ticks - EPOCH_OFFSET_TICKS;
+        let secs = rel / WINDOWS_TICK;
+        let nanos = ((rel % WINDOWS_TICK) * 100) as u32;
+        Some(UNIX_EPOCH + Duration::new(secs, nanos))
+    }
+
+    fn make_pattern(dir: &Path) -> Vec<u16> {
+        let mut s = OsString::from(dir.as_os_str());
+        let raw = dir.as_os_str().encode_wide().collect::<Vec<u16>>();
+        if !raw.ends_with(&[b'\\' as u16]) && !raw.ends_with(&[b'/' as u16]) {
+            s.push("\\");
+        }
+        s.push("*");
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn for_each_entry(dir: &Path, mut f: impl FnMut(RawEntry) -> bool) -> Result<(), String> {
+        let pattern = make_pattern(dir);
+        let mut data = WIN32_FIND_DATAW::default();
+        let handle = unsafe {
+            FindFirstFileExW(
+                PCWSTR(pattern.as_ptr()),
+                FindExInfoBasic,
+                (&mut data as *mut WIN32_FIND_DATAW).cast(),
+                FindExSearchNameMatch,
+                None,
+                FIND_FIRST_EX_LARGE_FETCH,
+            )
+        }
+        .map_err(|e| format!("Cannot open {}: {e}", dir.display()))?;
+
+        loop {
+            let name_len = data
+                .cFileName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(data.cFileName.len());
+            let name_slice = &data.cFileName[..name_len];
+            let is_dot = name_slice == [b'.' as u16]
+                || name_slice == [b'.' as u16, b'.' as u16];
+            if !is_dot {
+                let name = OsString::from_wide(name_slice)
+                    .to_string_lossy()
+                    .into_owned();
+                let size = ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
+                let entry = RawEntry {
+                    name,
+                    attrs: data.dwFileAttributes,
+                    size,
+                    created: filetime_to_system_time(data.ftCreationTime),
+                    modified: filetime_to_system_time(data.ftLastWriteTime),
+                };
+                if !f(entry) {
+                    break;
+                }
+            }
+            if unsafe { FindNextFileW(handle, &mut data) }.is_err() {
+                break;
+            }
+        }
+        let _ = unsafe { FindClose(handle) };
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+pub fn compute_dir_size(root: &Path) -> u64 {
+    let mut total: u64 = 0;
+    let mut stack = vec![root.to_path_buf()];
+
+    while let Some(dir) = stack.pop() {
+        let _ = win_find::for_each_entry(&dir, |entry| {
+            // Skip symlinks/junctions to avoid cycles and double-counting on Windows
+            if entry.is_reparse_point() {
+                return true;
+            }
+            if entry.is_dir() {
+                stack.push(dir.join(&entry.name));
+            } else {
+                total = total.saturating_add(entry.size);
+            }
+            true
+        });
+    }
+    total
+}
+
+#[cfg(not(windows))]
 pub fn compute_dir_size(root: &Path) -> u64 {
     let mut total: u64 = 0;
     let mut stack = vec![root.to_path_buf()];
@@ -278,7 +415,7 @@ pub fn compute_dir_size(root: &Path) -> u64 {
             let Ok(ft) = item.file_type() else {
                 continue;
             };
-            // Skip symlinks/junctions to avoid cycles and double-counting on Windows
+            // Skip symlinks/junctions to avoid cycles and double-counting
             if ft.is_symlink() {
                 continue;
             }
@@ -324,78 +461,166 @@ pub fn search_dir_recursive_cancel<F: Fn() -> bool>(
     struct Candidate {
         score: i32,
         is_dir: bool,
+        is_hidden: bool,
         display_name: String,
         display_name_lower: String,
         path: PathBuf,
-        metadata: Option<fs::Metadata>,
+        size: u64,
+        attrs: u32,
+        created: Option<std::time::SystemTime>,
+        modified: Option<std::time::SystemTime>,
         order: usize,
     }
     let mut matched: Vec<Candidate> = Vec::new();
 
-    while let Some(dir) = queue.pop_front() {
-        if visited >= MAX_VISITED || is_cancelled() {
-            break;
-        }
-        let Ok(read_dir) = fs::read_dir(&dir) else {
-            continue;
-        };
-        let is_root = dir == root;
-        for item in read_dir.flatten() {
-            visited += 1;
-            if (visited & 63) == 0 && is_cancelled() {
-                return Vec::new();
-            }
-            if visited >= MAX_VISITED {
+    #[cfg(windows)]
+    {
+        while let Some(dir) = queue.pop_front() {
+            if visited >= MAX_VISITED || is_cancelled() {
                 break;
             }
-            let Ok(ft) = item.file_type() else {
-                continue;
-            };
-            let is_dir = ft.is_dir();
-            let file_name = item.file_name().to_string_lossy().to_string();
-            if !show_hidden && file_name.starts_with('.') {
-                continue;
-            }
+            let is_root = dir == root;
+            let _ = win_find::for_each_entry(&dir, |entry| {
+                visited += 1;
+                if (visited & 63) == 0 && is_cancelled() {
+                    return false;
+                }
+                if visited >= MAX_VISITED {
+                    return false;
+                }
+                let is_hidden = entry.is_hidden();
+                if !show_hidden && is_hidden {
+                    return true;
+                }
+                let is_dir = entry.is_dir();
+                let entry_path = dir.join(&entry.name);
+                if is_dir && !entry.is_reparse_point() {
+                    queue.push_back(entry_path.clone());
+                }
 
-            let entry_path = item.path();
-            if is_dir {
-                queue.push_back(entry_path.clone());
-            }
-
-            let fn_score = pq.score_str(&file_name).map(|s| s + 40);
-            let (score, display_name) = if let Some(s) = fn_score {
-                let dn = if is_root {
-                    file_name
+                let fn_score = pq.score_str(&entry.name).map(|s| s + 40);
+                let (score, display_name) = if let Some(s) = fn_score {
+                    let dn = if is_root {
+                        entry.name
+                    } else {
+                        entry_path
+                            .strip_prefix(root)
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or(entry.name)
+                    };
+                    (Some(s), dn)
+                } else if is_root {
+                    (None, String::new())
                 } else {
-                    entry_path
+                    let dn = entry_path
                         .strip_prefix(root)
                         .map(|p| p.to_string_lossy().to_string())
-                        .unwrap_or(file_name)
+                        .unwrap_or(entry.name);
+                    let s = pq.score_str(&dn);
+                    (s, dn)
                 };
-                (Some(s), dn)
-            } else if is_root {
-                (None, String::new())
-            } else {
-                let dn = entry_path
-                    .strip_prefix(root)
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or(file_name);
-                let s = pq.score_str(&dn);
-                (s, dn)
-            };
 
-            if let Some(s) = score {
-                let display_name_lower = display_name.to_lowercase();
-                let metadata = item.metadata().ok();
-                matched.push(Candidate {
-                    score: s,
-                    is_dir,
-                    display_name,
-                    display_name_lower,
-                    path: entry_path,
-                    metadata,
-                    order: visited,
-                });
+                if let Some(s) = score {
+                    let display_name_lower = display_name.to_lowercase();
+                    matched.push(Candidate {
+                        score: s,
+                        is_dir,
+                        is_hidden,
+                        display_name,
+                        display_name_lower,
+                        path: entry_path,
+                        size: if is_dir { 0 } else { entry.size },
+                        attrs: entry.attrs,
+                        created: entry.created,
+                        modified: entry.modified,
+                        order: visited,
+                    });
+                }
+                true
+            });
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        while let Some(dir) = queue.pop_front() {
+            if visited >= MAX_VISITED || is_cancelled() {
+                break;
+            }
+            let Ok(read_dir) = fs::read_dir(&dir) else {
+                continue;
+            };
+            let is_root = dir == root;
+            for item in read_dir.flatten() {
+                visited += 1;
+                if (visited & 63) == 0 && is_cancelled() {
+                    return Vec::new();
+                }
+                if visited >= MAX_VISITED {
+                    break;
+                }
+                let Ok(ft) = item.file_type() else {
+                    continue;
+                };
+                let is_symlink = ft.is_symlink();
+                let is_dir = ft.is_dir();
+                let file_name = item.file_name().to_string_lossy().to_string();
+                if !show_hidden && file_name.starts_with('.') {
+                    continue;
+                }
+
+                let entry_path = item.path();
+                if is_dir && !is_symlink {
+                    queue.push_back(entry_path.clone());
+                }
+
+                let fn_score = pq.score_str(&file_name).map(|s| s + 40);
+                let (score, display_name) = if let Some(s) = fn_score {
+                    let dn = if is_root {
+                        file_name
+                    } else {
+                        entry_path
+                            .strip_prefix(root)
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or(file_name)
+                    };
+                    (Some(s), dn)
+                } else if is_root {
+                    (None, String::new())
+                } else {
+                    let dn = entry_path
+                        .strip_prefix(root)
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or(file_name);
+                    let s = pq.score_str(&dn);
+                    (s, dn)
+                };
+
+                if let Some(s) = score {
+                    let display_name_lower = display_name.to_lowercase();
+                    let metadata = item.metadata().ok();
+                    let (size, modified, created) = match metadata {
+                        Some(m) => (
+                            if is_dir { 0 } else { m.len() },
+                            m.modified().ok(),
+                            m.created().ok(),
+                        ),
+                        None => (0, None, None),
+                    };
+                    matched.push(Candidate {
+                        score: s,
+                        is_dir,
+                        is_hidden: false,
+                        display_name,
+                        display_name_lower,
+                        path: entry_path,
+                        size,
+                        attrs: 0,
+                        created,
+                        modified,
+                        order: visited,
+                    });
+                }
             }
         }
     }
@@ -423,26 +648,13 @@ pub fn search_dir_recursive_cancel<F: Fn() -> bool>(
     let root_is_gdrive = is_google_drive_path(root);
     let mut results = Vec::with_capacity(matched.len());
     for c in matched {
-        let Some(metadata) = c.metadata.or_else(|| fs::metadata(&c.path).ok()) else {
-            continue;
-        };
-        let file_name_str = c
-            .path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("");
-        let is_hidden = is_hidden_entry(file_name_str, &metadata);
-        if !show_hidden && is_hidden {
-            continue;
-        }
-        let size = if c.is_dir { 0 } else { metadata.len() };
         let size_str = if c.is_dir {
             String::new()
         } else {
-            format_size(size)
+            format_size(c.size)
         };
-        let modified = metadata.modified().ok().map(DateTime::<Local>::from);
-        let created = metadata.created().ok().map(DateTime::<Local>::from);
+        let modified = c.modified.map(DateTime::<Local>::from);
+        let created = c.created.map(DateTime::<Local>::from);
         let modified_str = format_modified(modified);
         let extension = if c.is_dir {
             String::new()
@@ -454,14 +666,15 @@ pub fn search_dir_recursive_cancel<F: Fn() -> bool>(
                 .to_lowercase()
         };
         let is_gdrive = root_is_gdrive || is_google_drive_path(&c.path);
-        let sync_status = detect_cloud_sync_fast(is_gdrive, &extension, &metadata);
+        let sync_status =
+            detect_cloud_sync_attrs(is_gdrive, &extension, c.attrs, c.modified, c.created);
         results.push(FileEntry {
             name: c.display_name,
             name_lower: c.display_name_lower,
             path: c.path,
             is_dir: c.is_dir,
-            is_hidden,
-            size,
+            is_hidden: c.is_hidden,
+            size: c.size,
             size_str,
             created,
             modified,
@@ -495,12 +708,13 @@ fn is_gdrive_entry_name(name_lower: &str) -> bool {
 }
 
 #[cfg(windows)]
-fn detect_cloud_sync_fast(
+fn detect_cloud_sync_attrs(
     is_gdrive: bool,
     ext_lower: &str,
-    metadata: &fs::Metadata,
+    attrs: u32,
+    modified: Option<std::time::SystemTime>,
+    created: Option<std::time::SystemTime>,
 ) -> CloudSyncStatus {
-    use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
     const FILE_ATTRIBUTE_PINNED: u32 = 0x0008_0000;
     const FILE_ATTRIBUTE_UNPINNED: u32 = 0x0010_0000;
@@ -518,7 +732,6 @@ fn detect_cloud_sync_fast(
         return CloudSyncStatus::CloudOnly;
     }
 
-    let attrs = metadata.file_attributes();
     if (attrs
         & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
             | FILE_ATTRIBUTE_RECALL_ON_OPEN
@@ -532,12 +745,11 @@ fn detect_cloud_sync_fast(
     }
 
     if (attrs & FILE_ATTRIBUTE_UNPINNED) == 0 {
-        let recent = |t: std::io::Result<std::time::SystemTime>| {
-            t.ok()
-                .and_then(|st| st.elapsed().ok())
+        let recent = |t: Option<std::time::SystemTime>| {
+            t.and_then(|st| st.elapsed().ok())
                 .is_some_and(|d| d < std::time::Duration::from_secs(5))
         };
-        if recent(metadata.modified()) || recent(metadata.created()) {
+        if recent(modified) || recent(created) {
             return CloudSyncStatus::Syncing;
         }
         return CloudSyncStatus::Synced;
@@ -546,21 +758,14 @@ fn detect_cloud_sync_fast(
 }
 
 #[cfg(not(windows))]
-fn detect_cloud_sync_fast(
+fn detect_cloud_sync_attrs(
     _is_gdrive: bool,
     _ext_lower: &str,
-    _metadata: &fs::Metadata,
+    _attrs: u32,
+    _modified: Option<std::time::SystemTime>,
+    _created: Option<std::time::SystemTime>,
 ) -> CloudSyncStatus {
     CloudSyncStatus::None
-}
-
-#[cfg(windows)]
-fn is_hidden_entry(file_name: &str, metadata: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
-    const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
-    let attrs = metadata.file_attributes();
-    (attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0 || file_name.starts_with('.')
 }
 
 #[cfg(not(windows))]
@@ -689,27 +894,38 @@ impl PreparedQuery {
 
 pub fn fuzzy_match_indices(query: &str, candidate: &str) -> Option<(i32, Vec<usize>)> {
     let q_trimmed = query.trim().to_lowercase();
-    let q_chars: Vec<char> = q_trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    let q_trimmed_chars: Vec<char> = q_trimmed.chars().collect();
+    let q_chars: Vec<char> = q_trimmed_chars
+        .iter()
+        .copied()
+        .filter(|c| !c.is_whitespace())
+        .collect();
     if q_chars.is_empty() {
         return Some((0, Vec::new()));
     }
 
-    let c_lower = candidate.to_lowercase();
+    // Lowercase character-by-character so returned indices always align 1:1 with `candidate.chars()`.
+    let c_chars: Vec<char> = candidate
+        .chars()
+        .map(|c| c.to_lowercase().next().unwrap_or(c))
+        .collect();
 
     // Prefer contiguous substring match so whole words (e.g. "exe") highlight together.
-    if let Some(byte_idx) = c_lower.find(&q_trimmed) {
-        let char_start = c_lower[..byte_idx].chars().count();
-        let len = q_trimmed.chars().count();
-        let indices: Vec<usize> = (char_start..char_start + len).collect();
-        let mut score = 60 + (len as i32 * 25);
-        if char_start == 0 {
-            score += 20;
-        } else if let Some(prev) = c_lower[..byte_idx].chars().next_back() {
-            if matches!(prev, ' ' | '_' | '-' | '.' | '\\' | '/') {
+    if q_trimmed_chars.len() <= c_chars.len() {
+        if let Some(char_start) = c_chars
+            .windows(q_trimmed_chars.len())
+            .position(|w| w == q_trimmed_chars.as_slice())
+        {
+            let len = q_trimmed_chars.len();
+            let indices: Vec<usize> = (char_start..char_start + len).collect();
+            let mut score = 60 + (len as i32 * 25);
+            if char_start == 0 {
+                score += 20;
+            } else if matches!(c_chars[char_start - 1], ' ' | '_' | '-' | '.' | '\\' | '/') {
                 score += 15;
             }
+            return Some((score, indices));
         }
-        return Some((score, indices));
     }
 
     let mut qi = 0;
@@ -718,7 +934,7 @@ pub fn fuzzy_match_indices(query: &str, candidate: &str) -> Option<(i32, Vec<usi
     let mut indices = Vec::with_capacity(q_chars.len());
     let mut prev_ch = '\0';
 
-    for (ci, ch) in c_lower.chars().enumerate() {
+    for (ci, &ch) in c_chars.iter().enumerate() {
         if ch == q_chars[qi] {
             score += 10;
             if let Some(prev) = prev_match_idx {
@@ -747,6 +963,86 @@ pub fn fuzzy_match(query: &str, candidate: &str) -> Option<i32> {
     PreparedQuery::new(query).score_str(candidate)
 }
 
+#[cfg(windows)]
+pub fn read_dir_entries(
+    path: &Path,
+    show_hidden: bool,
+    filter: &str,
+    sort_by: SortBy,
+    sort_order: SortOrder,
+) -> Result<Vec<FileEntry>, String> {
+    let pq = PreparedQuery::new(filter);
+    let has_filter = !pq.is_empty();
+    let parent_is_gdrive = is_google_drive_path(path);
+    let mut scored_entries: Vec<(i32, FileEntry)> = Vec::new();
+
+    win_find::for_each_entry(path, |raw| {
+        if !show_hidden && raw.is_hidden() {
+            return true;
+        }
+        let name = raw.name;
+        let name_lower = name.to_lowercase();
+        let score = if has_filter {
+            match pq.score_lower(&name_lower) {
+                Some(s) => s,
+                None => return true,
+            }
+        } else {
+            0
+        };
+
+        let is_hidden = (raw.attrs & 0x6) != 0 || name.starts_with('.');
+        let is_dir = (raw.attrs & 0x10) != 0;
+        let entry_path = path.join(&name);
+        let size = if is_dir { 0 } else { raw.size };
+        let size_str = if is_dir {
+            String::new()
+        } else {
+            format_size(size)
+        };
+        let modified = raw.modified.map(DateTime::<Local>::from);
+        let created = raw.created.map(DateTime::<Local>::from);
+        let modified_str = format_modified(modified);
+        let extension = if is_dir {
+            String::new()
+        } else {
+            entry_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_lowercase()
+        };
+        let is_gdrive = parent_is_gdrive || is_gdrive_entry_name(&name_lower);
+        let sync_status =
+            detect_cloud_sync_attrs(is_gdrive, &extension, raw.attrs, raw.modified, raw.created);
+        scored_entries.push((
+            score,
+            FileEntry {
+                name,
+                name_lower,
+                path: entry_path,
+                is_dir,
+                is_hidden,
+                size,
+                size_str,
+                created,
+                modified,
+                modified_str,
+                extension,
+                sync_status,
+            },
+        ));
+        true
+    })?;
+
+    scored_entries.sort_by(|(sa, a), (sb, b)| {
+        compare_entries(a, b, *sa, *sb, has_filter, sort_by, sort_order, None)
+    });
+
+    Ok(scored_entries.into_iter().map(|(_, e)| e).collect())
+}
+
+#[cfg(not(windows))]
 pub fn read_dir_entries(
     path: &Path,
     show_hidden: bool,
@@ -790,8 +1086,10 @@ pub fn read_dir_entries(
         } else {
             format_size(size)
         };
-        let modified = metadata.modified().ok().map(DateTime::<Local>::from);
-        let created = metadata.created().ok().map(DateTime::<Local>::from);
+        let mod_sys = metadata.modified().ok();
+        let cre_sys = metadata.created().ok();
+        let modified = mod_sys.map(DateTime::<Local>::from);
+        let created = cre_sys.map(DateTime::<Local>::from);
         let modified_str = format_modified(modified);
         let extension = if is_dir {
             String::new()
@@ -803,7 +1101,7 @@ pub fn read_dir_entries(
                 .to_lowercase()
         };
         let is_gdrive = parent_is_gdrive || is_gdrive_entry_name(&name_lower);
-        let sync_status = detect_cloud_sync_fast(is_gdrive, &extension, &metadata);
+        let sync_status = detect_cloud_sync_attrs(is_gdrive, &extension, 0, mod_sys, cre_sys);
         scored_entries.push((
             score,
             FileEntry {
@@ -1025,7 +1323,11 @@ pub fn rename_item(path: &Path, new_name: &str) -> Result<PathBuf, String> {
     if target == path {
         return Ok(target);
     }
-    if target.exists() {
+    let is_case_only_rename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|orig| orig.to_lowercase() == trimmed.to_lowercase());
+    if !is_case_only_rename && target.exists() {
         return Err(format!("'{}' already exists", trimmed));
     }
     fs::rename(path, &target).map_err(|e| format!("Rename failed: {e}"))?;
@@ -1802,63 +2104,86 @@ pub fn create_shortcuts(sources: &[PathBuf], dest_dir: &Path) -> Result<Vec<Path
         return Err("No items selected".to_string());
     }
     let mut created = Vec::with_capacity(sources.len());
-    for src in sources {
-        let stem = if src.is_dir() {
-            src.file_name()
-        } else {
-            src.file_stem().or_else(|| src.file_name())
-        }
-        .and_then(|n| n.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Shortcut");
-        let lnk_path = unique_dest_path(dest_dir, &format!("{stem} - Shortcut.lnk"));
 
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let workdir = src
-                .parent()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let script = "\
-                $ws = New-Object -ComObject WScript.Shell; \
-                $s = $ws.CreateShortcut($env:RUSTDIR_LNK_PATH); \
-                $s.TargetPath = $env:RUSTDIR_LNK_TARGET; \
-                if ($env:RUSTDIR_LNK_WORKDIR) { $s.WorkingDirectory = $env:RUSTDIR_LNK_WORKDIR }; \
-                $s.Save()";
-            let output = std::process::Command::new("powershell")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-WindowStyle",
-                    "Hidden",
-                    "-Command",
-                    script,
-                ])
-                .env("RUSTDIR_LNK_PATH", &lnk_path)
-                .env("RUSTDIR_LNK_TARGET", src)
-                .env("RUSTDIR_LNK_WORKDIR", &workdir)
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-                .map_err(|e| format!("Failed to launch PowerShell: {e}"))?;
-            if !output.status.success() {
-                let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                return Err(if err.is_empty() {
-                    format!("Failed to create shortcut for '{}'", src.display())
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::{Interface, PCWSTR};
+        use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+        use windows::Win32::System::Com::{
+            CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
+            CoInitializeEx, CoUninitialize, IPersistFile,
+        };
+        use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        let should_uninit = if hr.is_ok() {
+            true
+        } else if hr == RPC_E_CHANGED_MODE {
+            false
+        } else {
+            return Err(format!(
+                "Failed to initialize COM: {}",
+                windows::core::Error::from(hr).message()
+            ));
+        };
+
+        let result = (|| -> Result<Vec<PathBuf>, String> {
+            for src in sources {
+                let stem = if src.is_dir() {
+                    src.file_name()
                 } else {
-                    err
-                });
+                    src.file_stem().or_else(|| src.file_name())
+                }
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Shortcut");
+                let lnk_path = unique_dest_path(dest_dir, &format!("{stem} - Shortcut.lnk"));
+
+                let link: IShellLinkW = unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_ALL) }
+                    .map_err(|e| format!("Failed to create ShellLink: {}", e.message()))?;
+                let target_wide: Vec<u16> = src
+                    .as_os_str()
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                unsafe { link.SetPath(PCWSTR(target_wide.as_ptr())) }
+                    .map_err(|e| format!("Failed to set shortcut target: {}", e.message()))?;
+
+                if let Some(parent) = src.parent() {
+                    let workdir_wide: Vec<u16> = parent
+                        .as_os_str()
+                        .encode_wide()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    let _ = unsafe { link.SetWorkingDirectory(PCWSTR(workdir_wide.as_ptr())) };
+                }
+
+                let persist: IPersistFile = link
+                    .cast()
+                    .map_err(|e| format!("Failed to query IPersistFile: {}", e.message()))?;
+                let lnk_wide: Vec<u16> = lnk_path
+                    .as_os_str()
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                unsafe { persist.Save(PCWSTR(lnk_wide.as_ptr()), true) }
+                    .map_err(|e| format!("Failed to save shortcut '{}': {}", lnk_path.display(), e.message()))?;
+                created.push(lnk_path);
             }
-            created.push(lnk_path);
+            Ok(created)
+        })();
+
+        if should_uninit {
+            unsafe { CoUninitialize() };
         }
-        #[cfg(not(windows))]
-        {
-            let _ = lnk_path;
-            return Err("Shortcuts (.lnk) are only supported on Windows".to_string());
-        }
+        result
     }
-    Ok(created)
+    #[cfg(not(windows))]
+    {
+        let _ = (dest_dir, &mut created);
+        Err("Shortcuts (.lnk) are only supported on Windows".to_string())
+    }
 }
 
 pub struct ExtractOutcome {
@@ -2159,36 +2484,98 @@ pub fn open_item(path: &Path) -> Result<(), String> {
 
 #[cfg(windows)]
 pub fn invoke_shell_verb(path: &Path, verb_name: &str) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    let Some(parent) = path.parent().map(|p| p.to_path_buf()) else {
-        return;
-    };
-    let Some(name) = path.file_name().and_then(|n| n.to_str()).map(|s| s.to_string()) else {
-        return;
-    };
+    let target = path.to_path_buf();
     let verb = verb_name.to_string();
 
     std::thread::spawn(move || {
-        let dir_esc = parent.to_string_lossy().replace('\'', "''");
-        let name_esc = name.replace('\'', "''");
-        let verb_esc = verb.replace('\'', "''");
-        let script = format!(
-            "$sh = New-Object -ComObject Shell.Application; \
-             $ns = $sh.Namespace('{dir_esc}'); \
-             if ($ns) {{ \
-               $it = $ns.ParseName('{name_esc}'); \
-               if ($it) {{ \
-                 $v = $it.Verbs() | Where-Object {{ ($_.Name -replace '&','') -eq '{verb_esc}' }} | Select-Object -First 1; \
-                 if ($v) {{ $v.DoIt() }} \
-               }} \
-             }}"
-        );
-        let _ = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::{PCSTR, PCWSTR};
+        use windows::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE};
+        use windows::Win32::System::Com::{
+            COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+            IBindCtx,
+        };
+        use windows::Win32::UI::Shell::{
+            BHID_SFUIObject, CMINVOKECOMMANDINFO, IContextMenu, IShellItem,
+            SHCreateItemFromParsingName,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuItemID, GetMenuStringW,
+            GetSubMenu, HMENU, MF_BYPOSITION, SW_SHOWNORMAL,
+        };
+
+        unsafe fn find_menu_cmd_id(hmenu: HMENU, target_verb: &str) -> Option<u32> {
+            let count = unsafe { GetMenuItemCount(Some(hmenu)) };
+            if count <= 0 {
+                return None;
+            }
+            let mut buf = [0u16; 256];
+            for pos in 0..count {
+                let len = unsafe {
+                    GetMenuStringW(hmenu, pos as u32, Some(&mut buf), MF_BYPOSITION)
+                };
+                if len > 0 {
+                    let raw = String::from_utf16_lossy(&buf[..len as usize]);
+                    let cleaned = raw.replace('&', "");
+                    if cleaned.eq_ignore_ascii_case(target_verb) {
+                        let id = unsafe { GetMenuItemID(hmenu, pos) };
+                        if id != u32::MAX && id >= 1 {
+                            return Some(id);
+                        }
+                    }
+                }
+                let sub = unsafe { GetSubMenu(hmenu, pos) };
+                if !sub.0.is_null() {
+                    if let Some(found) = unsafe { find_menu_cmd_id(sub, target_verb) } {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        let should_uninit = if hr.is_ok() {
+            true
+        } else if hr == RPC_E_CHANGED_MODE {
+            false
+        } else {
+            return;
+        };
+
+        let wide: Vec<u16> = target
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        if let Ok(item) =
+            unsafe { SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wide.as_ptr()), None) }
+        {
+            if let Ok(ctx_menu) = unsafe {
+                item.BindToHandler::<_, IContextMenu>(None::<&IBindCtx>, &BHID_SFUIObject)
+            } {
+                if let Ok(hmenu) = unsafe { CreatePopupMenu() } {
+                    let q_hr = unsafe { ctx_menu.QueryContextMenu(hmenu, 0, 1, 0x7FFF, 0) };
+                    if q_hr.is_ok() {
+                        if let Some(cmd_id) = unsafe { find_menu_cmd_id(hmenu, &verb) } {
+                            let ici = CMINVOKECOMMANDINFO {
+                                cbSize: std::mem::size_of::<CMINVOKECOMMANDINFO>() as u32,
+                                hwnd: HWND(std::ptr::null_mut()),
+                                lpVerb: PCSTR((cmd_id - 1) as usize as *const u8),
+                                nShow: SW_SHOWNORMAL.0,
+                                ..Default::default()
+                            };
+                            let _ = unsafe { ctx_menu.InvokeCommand(&ici) };
+                        }
+                    }
+                    let _ = unsafe { DestroyMenu(hmenu) };
+                }
+            }
+        }
+
+        if should_uninit {
+            unsafe { CoUninitialize() };
+        }
     });
 }
 
@@ -2277,128 +2664,357 @@ pub fn is_newer_version(latest: &str, current: &str) -> bool {
     }
 }
 
-pub fn check_github_update(current_version: &str) -> Result<Option<UpdateInfo>, String> {
-    let script = r#"
-$ErrorActionPreference = 'Stop'
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-$headers = @{ 'User-Agent' = 'rustdir-updater' }
-$uri = 'https://api.github.com/repos/cutbypham/rustdir/releases/latest'
-try {
-  $rel = Invoke-RestMethod -Uri $uri -Headers $headers -TimeoutSec 12
-} catch {
-  Start-Sleep -Milliseconds 1500
-  $rel = Invoke-RestMethod -Uri $uri -Headers $headers -TimeoutSec 12
-}
-$tag = [string]$rel.tag_name
-$asset = $rel.assets | Where-Object { $_.name -like '*-setup.exe' } | Select-Object -First 1
-if (-not $asset) { $asset = $rel.assets | Where-Object { $_.name -eq 'rustdir.exe' } | Select-Object -First 1 }
-if (-not $asset) { $asset = $rel.assets | Where-Object { $_.name -like '*.zip' } | Select-Object -First 1 }
-if ($asset) {
-  Write-Output "$tag|$($asset.name)|$($asset.browser_download_url)|$($asset.size)"
-} else {
-  Write-Output "$tag|||"
-}
-"#;
-    let mut cmd = std::process::Command::new("powershell");
-    cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
+fn parse_json_string(s: &str, start: usize) -> Option<(String, usize)> {
+    let bytes = s.as_bytes();
+    if bytes.get(start) != Some(&b'"') {
+        return None;
     }
-    let out = cmd
-        .output()
-        .map_err(|e| format!("Failed to check for updates: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let lower = err.to_ascii_lowercase();
-        let friendly = if lower.contains("(504)")
-            || lower.contains("gateway timeout")
-            || lower.contains("timed out")
-        {
-            "Update check timed out — try again later".to_string()
-        } else if lower.contains("(502)") || lower.contains("(503)") {
-            "GitHub is temporarily unavailable — try again later".to_string()
-        } else if lower.contains("(403)") || lower.contains("rate limit") {
-            "GitHub API rate limit reached — try again later".to_string()
-        } else if lower.contains("(404)") {
-            "No published release found".to_string()
-        } else if let Some(first_line) = err.lines().find(|l| !l.trim().is_empty()) {
-            format!("Update check failed: {}", first_line.trim())
+    let mut out = String::new();
+    let mut i = start + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            return Some((out, i + 1));
+        }
+        if b == b'\\' {
+            i += 1;
+            let esc = *bytes.get(i)?;
+            match esc {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'/' => out.push('/'),
+                b'b' => out.push('\u{0008}'),
+                b'f' => out.push('\u{000C}'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                b'u' => {
+                    let hex = s.get(i + 1..i + 5)?;
+                    let code = u16::from_str_radix(hex, 16).ok()?;
+                    if let Some(ch) = char::from_u32(code as u32) {
+                        out.push(ch);
+                    }
+                    i += 4;
+                }
+                _ => out.push(esc as char),
+            }
+            i += 1;
         } else {
-            "Failed to reach GitHub Releases".to_string()
+            let ch = s[i..].chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    None
+}
+
+fn find_json_key_value_start(s: &str, key: &str) -> Option<usize> {
+    let needle = format!("\"{key}\"");
+    let mut offset = 0;
+    while let Some(pos) = s[offset..].find(&needle) {
+        let abs = offset + pos + needle.len();
+        let rest = s[abs..].trim_start();
+        if let Some(after_colon) = rest.strip_prefix(':') {
+            let val_offset = abs + (s[abs..].len() - after_colon.len());
+            let trimmed = s[val_offset..].trim_start();
+            return Some(val_offset + (s[val_offset..].len() - trimmed.len()));
+        }
+        offset = abs;
+    }
+    None
+}
+
+fn parse_github_latest_release_json(json: &str) -> Option<(String, Vec<(String, String, u64)>)> {
+    let tag_start = find_json_key_value_start(json, "tag_name")?;
+    let (tag, _) = parse_json_string(json, tag_start)?;
+
+    let mut assets = Vec::new();
+    if let Some(assets_start) = find_json_key_value_start(json, "assets") {
+        let bytes = json.as_bytes();
+        if bytes.get(assets_start) == Some(&b'[') {
+            let mut i = assets_start + 1;
+            let mut depth = 0usize;
+            let mut obj_start: Option<usize> = None;
+            let mut in_str = false;
+            let mut escape = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if in_str {
+                    if escape {
+                        escape = false;
+                    } else if b == b'\\' {
+                        escape = true;
+                    } else if b == b'"' {
+                        in_str = false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                match b {
+                    b'"' => in_str = true,
+                    b'{' => {
+                        if depth == 0 {
+                            obj_start = Some(i);
+                        }
+                        depth += 1;
+                    }
+                    b'}' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            if let Some(st) = obj_start.take() {
+                                let obj = &json[st..=i];
+                                let name = find_json_key_value_start(obj, "name")
+                                    .and_then(|p| parse_json_string(obj, p))
+                                    .map(|(v, _)| v);
+                                let url = find_json_key_value_start(obj, "browser_download_url")
+                                    .and_then(|p| parse_json_string(obj, p))
+                                    .map(|(v, _)| v);
+                                let size = find_json_key_value_start(obj, "size")
+                                    .and_then(|p| {
+                                        let num_end = obj[p..]
+                                            .find(|c: char| !c.is_ascii_digit())
+                                            .unwrap_or(obj.len() - p);
+                                        obj[p..p + num_end].parse::<u64>().ok()
+                                    })
+                                    .unwrap_or(0);
+                                if let (Some(n), Some(u)) = (name, url) {
+                                    assets.push((n, u, size));
+                                }
+                            }
+                        }
+                    }
+                    b']' if depth == 0 => break,
+                    _ => {}
+                }
+                i += 1;
+            }
+        }
+    }
+    Some((tag, assets))
+}
+
+fn friendly_http_error(status: u32) -> String {
+    match status {
+        504 => "Update check timed out — try again later".to_string(),
+        502 | 503 => "GitHub is temporarily unavailable — try again later".to_string(),
+        403 => "GitHub API rate limit reached — try again later".to_string(),
+        404 => "No published release found".to_string(),
+        _ => format!("Update check failed (HTTP {status})"),
+    }
+}
+
+#[cfg(windows)]
+mod win_http {
+    use std::ffi::c_void;
+    use windows::core::{PCWSTR, w};
+    use windows::Win32::Networking::WinHttp::{
+        URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
+        WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+        WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest,
+        WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+    };
+
+    struct HandleGuard(*mut c_void);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = WinHttpCloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    pub fn open_get(url: &str) -> Result<(u32, u64, impl FnMut(&mut [u8]) -> Result<usize, String>), String> {
+        let url_wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut host_buf = vec![0u16; 256];
+        let mut path_buf = vec![0u16; 2048];
+        let mut comps = URL_COMPONENTS {
+            dwStructSize: std::mem::size_of::<URL_COMPONENTS>() as u32,
+            lpszHostName: windows::core::PWSTR(host_buf.as_mut_ptr()),
+            dwHostNameLength: host_buf.len() as u32,
+            lpszUrlPath: windows::core::PWSTR(path_buf.as_mut_ptr()),
+            dwUrlPathLength: path_buf.len() as u32,
+            ..Default::default()
         };
-        return Err(friendly);
+        unsafe { WinHttpCrackUrl(&url_wide[..url_wide.len() - 1], 0, &mut comps) }
+            .map_err(|e| format!("Invalid URL: {}", e.message()))?;
+
+        let host_wide: Vec<u16> = host_buf[..comps.dwHostNameLength as usize]
+            .iter()
+            .copied()
+            .chain(std::iter::once(0))
+            .collect();
+        let path_wide: Vec<u16> = path_buf[..comps.dwUrlPathLength as usize]
+            .iter()
+            .copied()
+            .chain(std::iter::once(0))
+            .collect();
+        let is_https = comps.nScheme.0 == 2; // INTERNET_SCHEME_HTTPS
+        let port = comps.nPort;
+
+        let session = HandleGuard(unsafe {
+            WinHttpOpen(
+                w!("rustdir-updater"),
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                0,
+            )
+        });
+        if session.0.is_null() {
+            return Err("Failed to initialize WinHTTP".to_string());
+        }
+
+        let conn = HandleGuard(unsafe {
+            WinHttpConnect(session.0, PCWSTR(host_wide.as_ptr()), port, 0)
+        });
+        if conn.0.is_null() {
+            return Err("Failed to connect to GitHub".to_string());
+        }
+
+        let flags = if is_https {
+            WINHTTP_FLAG_SECURE
+        } else {
+            windows::Win32::Networking::WinHttp::WINHTTP_OPEN_REQUEST_FLAGS(0)
+        };
+        let req = HandleGuard(unsafe {
+            WinHttpOpenRequest(
+                conn.0,
+                w!("GET"),
+                PCWSTR(path_wide.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                std::ptr::null(),
+                flags,
+            )
+        });
+        if req.0.is_null() {
+            return Err("Failed to create HTTP request".to_string());
+        }
+
+        unsafe { WinHttpSendRequest(req.0, None, None, 0, 0, 0) }
+            .map_err(|e| format!("Failed to reach GitHub Releases: {}", e.message()))?;
+        unsafe { WinHttpReceiveResponse(req.0, std::ptr::null_mut()) }
+            .map_err(|e| format!("Failed waiting for GitHub Releases: {}", e.message()))?;
+
+        let mut status: u32 = 0;
+        let mut status_len = std::mem::size_of::<u32>() as u32;
+        let mut idx: u32 = 0;
+        unsafe {
+            WinHttpQueryHeaders(
+                req.0,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some((&mut status as *mut u32).cast()),
+                &mut status_len,
+                &mut idx,
+            )
+        }
+        .map_err(|e| format!("Failed reading HTTP status: {}", e.message()))?;
+
+        let mut content_len: u32 = 0;
+        let mut cl_size = std::mem::size_of::<u32>() as u32;
+        let mut cl_idx: u32 = 0;
+        let total = if unsafe {
+            WinHttpQueryHeaders(
+                req.0,
+                WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some((&mut content_len as *mut u32).cast()),
+                &mut cl_size,
+                &mut cl_idx,
+            )
+        }
+        .is_ok()
+        {
+            content_len as u64
+        } else {
+            0
+        };
+
+        let read_fn = move |buf: &mut [u8]| -> Result<usize, String> {
+            let mut bytes_read: u32 = 0;
+            unsafe {
+                WinHttpReadData(
+                    req.0,
+                    buf.as_mut_ptr().cast(),
+                    buf.len() as u32,
+                    &mut bytes_read,
+                )
+            }
+            .map_err(|e| format!("HTTP read failed: {}", e.message()))?;
+            // Keep session and connection alive for the lifetime of the request closure.
+            let _ = (&session, &conn);
+            Ok(bytes_read as usize)
+        };
+
+        Ok((status, total, read_fn))
+    }
+}
+
+#[cfg(windows)]
+pub fn check_github_update(current_version: &str) -> Result<Option<UpdateInfo>, String> {
+    let url = "https://api.github.com/repos/cutbypham/rustdir/releases/latest";
+    let (status, _, mut read_chunk) = match win_http::open_get(url) {
+        Ok(res) => res,
+        Err(_) => {
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+            win_http::open_get(url)?
+        }
+    };
+    if status != 200 {
+        return Err(friendly_http_error(status));
     }
 
-    let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let parts: Vec<&str> = line.split('|').collect();
-    if parts.len() < 4 {
-        return Err("Unexpected response from GitHub Releases".to_string());
+    let mut body = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = read_chunk(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&buf[..n]);
     }
-    let tag = parts[0].trim();
-    let asset_name = parts[1].trim();
-    let download_url = parts[2].trim();
-    let asset_size = parts[3].trim().parse::<u64>().unwrap_or(0);
+    let json = String::from_utf8_lossy(&body);
+    let (tag, assets) = parse_github_latest_release_json(&json)
+        .ok_or_else(|| "Unexpected response from GitHub Releases".to_string())?;
 
-    if !is_newer_version(tag, current_version) {
+    if !is_newer_version(&tag, current_version) {
         return Ok(None);
     }
-    if download_url.is_empty() {
+
+    let picked = assets
+        .iter()
+        .find(|(n, _, _)| n.ends_with("-setup.exe"))
+        .or_else(|| assets.iter().find(|(n, _, _)| n == "rustdir.exe"))
+        .or_else(|| assets.iter().find(|(n, _, _)| n.ends_with(".zip")));
+
+    let Some((asset_name, download_url, asset_size)) = picked else {
         return Err(format!("Release {tag} has no Windows installer asset"));
-    }
+    };
 
     Ok(Some(UpdateInfo {
-        version: tag.to_string(),
-        asset_name: asset_name.to_string(),
-        download_url: download_url.to_string(),
-        asset_size,
+        version: tag,
+        asset_name: asset_name.clone(),
+        download_url: download_url.clone(),
+        asset_size: *asset_size,
     }))
 }
 
+#[cfg(not(windows))]
+pub fn check_github_update(_current_version: &str) -> Result<Option<UpdateInfo>, String> {
+    Err("Update check is only supported on Windows".to_string())
+}
+
+#[cfg(windows)]
 pub fn download_update_with_progress(
     info: &UpdateInfo,
     progress_tx: &std::sync::mpsc::Sender<TaskProgress>,
 ) -> Result<PathBuf, String> {
-    use std::io::{BufRead, BufReader};
-    use std::process::Stdio;
+    use std::io::Write;
 
     let dest = std::env::temp_dir().join(&info.asset_name);
-    let url_esc = info.download_url.replace('\'', "''");
-    let dest_esc = dest.to_string_lossy().replace('\'', "''");
-    let fallback_total = info.asset_size;
-
-    let script = format!(
-        r#"
-$ErrorActionPreference = 'Stop'
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-Add-Type -AssemblyName System.Net.Http
-$client = New-Object System.Net.Http.HttpClient
-$client.DefaultRequestHeaders.UserAgent.ParseAdd('rustdir-updater')
-$resp = $client.GetAsync('{url_esc}', [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).Result
-$resp.EnsureSuccessStatusCode() | Out-Null
-$total = $resp.Content.Headers.ContentLength
-if (-not $total) {{ $total = {fallback_total} }}
-$inStream = $resp.Content.ReadAsStreamAsync().Result
-$outStream = [System.IO.File]::Create('{dest_esc}')
-$buf = New-Object byte[] 65536
-$done = [long]0
-$lastEmit = [long]0
-while (($read = $inStream.Read($buf, 0, $buf.Length)) -gt 0) {{
-  $outStream.Write($buf, 0, $read)
-  $done += $read
-  if (($done - $lastEmit) -ge 131072 -or ($total -gt 0 -and $done -ge $total)) {{
-    Write-Output "PROGRESS|$done|$total"
-    $lastEmit = $done
-  }}
-}}
-$outStream.Close()
-$inStream.Close()
-$client.Dispose()
-Write-Output "PROGRESS|$done|$total"
-"#
-    );
-
     let _ = progress_tx.send(TaskProgress {
         label: "Downloading update".to_string(),
         done: 0,
@@ -2406,61 +3022,60 @@ Write-Output "PROGRESS|$done|$total"
         current_item: info.asset_name.clone(),
     });
 
-    let mut cmd = std::process::Command::new("powershell");
-    cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
+    let (status, content_len, mut read_chunk) = win_http::open_get(&info.download_url)?;
+    if status != 200 {
+        return Err(friendly_http_error(status));
     }
+    let total_b = if content_len > 0 {
+        content_len
+    } else {
+        info.asset_size
+    };
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to start download: {e}"))?;
+    let mut file =
+        fs::File::create(&dest).map_err(|e| format!("Failed to create update file: {e}"))?;
+    let mut buf = vec![0u8; 65_536];
+    let mut done_b: u64 = 0;
+    let mut last_emit: u64 = 0;
 
-    if let Some(stdout) = child.stdout.take() {
-        let reader = BufReader::new(stdout);
-        for line in reader.lines().map_while(Result::ok) {
-            if let Some(rest) = line.trim().strip_prefix("PROGRESS|") {
-                let mut parts = rest.split('|');
-                let done_b = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-                let total_b = parts
-                    .next()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(info.asset_size);
-                let done_kb = (done_b / 1024) as usize;
-                let total_kb = (total_b / 1024).max(done_b / 1024) as usize;
-                let done_mb = done_b as f64 / (1024.0 * 1024.0);
-                let total_mb = total_b as f64 / (1024.0 * 1024.0);
-                let detail = if total_b > 0 {
-                    format!("{} ({done_mb:.1}/{total_mb:.1} MB)", info.asset_name)
-                } else {
-                    format!("{} ({done_mb:.1} MB)", info.asset_name)
-                };
-                let _ = progress_tx.send(TaskProgress {
-                    label: "Downloading update".to_string(),
-                    done: done_kb,
-                    total: total_kb,
-                    current_item: detail,
-                });
-            }
+    loop {
+        let n = read_chunk(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n])
+            .map_err(|e| format!("Failed to write update file: {e}"))?;
+        done_b += n as u64;
+        if done_b.saturating_sub(last_emit) >= 131_072 || (total_b > 0 && done_b >= total_b) {
+            last_emit = done_b;
+            let done_kb = (done_b / 1024) as usize;
+            let total_kb = (total_b / 1024).max(done_b / 1024) as usize;
+            let done_mb = done_b as f64 / (1024.0 * 1024.0);
+            let total_mb = total_b as f64 / (1024.0 * 1024.0);
+            let detail = if total_b > 0 {
+                format!("{} ({done_mb:.1}/{total_mb:.1} MB)", info.asset_name)
+            } else {
+                format!("{} ({done_mb:.1} MB)", info.asset_name)
+            };
+            let _ = progress_tx.send(TaskProgress {
+                label: "Downloading update".to_string(),
+                done: done_kb,
+                total: total_kb,
+                current_item: detail,
+            });
         }
     }
-
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("Download interrupted: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if err.is_empty() {
-            "Failed to download update".to_string()
-        } else {
-            format!("Download failed: {err}")
-        });
-    }
+    file.flush()
+        .map_err(|e| format!("Failed to finalize update file: {e}"))?;
     Ok(dest)
+}
+
+#[cfg(not(windows))]
+pub fn download_update_with_progress(
+    _info: &UpdateInfo,
+    _progress_tx: &std::sync::mpsc::Sender<TaskProgress>,
+) -> Result<PathBuf, String> {
+    Err("Update download is only supported on Windows".to_string())
 }
 
 pub fn launch_downloaded_update(downloaded: &Path) -> Result<(), String> {
@@ -2478,13 +3093,13 @@ pub fn launch_downloaded_update(downloaded: &Path) -> Result<(), String> {
     }
     if name.ends_with(".exe") {
         if let Ok(cur_exe) = std::env::current_exe() {
-            let src = downloaded.to_string_lossy();
-            let dst = cur_exe.to_string_lossy();
-            let batch = format!(
-                "ping 127.0.0.1 -n 2 >nul & move /y \"{src}\" \"{dst}\" & start \"\" \"{dst}\""
-            );
             let mut cmd = std::process::Command::new("cmd");
-            cmd.args(["/C", &batch]);
+            cmd.args([
+                "/C",
+                "for /L %i in (1,1,15) do (move /y \"%RUSTDIR_UPD_SRC%\" \"%RUSTDIR_UPD_DST%\" >nul 2>nul && (start \"\" \"%RUSTDIR_UPD_DST%\" & exit /b 0) || ping 127.0.0.1 -n 2 >nul)",
+            ])
+            .env("RUSTDIR_UPD_SRC", downloaded)
+            .env("RUSTDIR_UPD_DST", &cur_exe);
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
@@ -2496,6 +3111,216 @@ pub fn launch_downloaded_update(downloaded: &Path) -> Result<(), String> {
         }
     }
     opener::open(downloaded).map_err(|e| format!("Failed to open update: {e}"))
+}
+
+pub struct DirWatcher {
+    state: std::sync::Arc<std::sync::Mutex<(Option<PathBuf>, bool)>>,
+    #[cfg(windows)]
+    ctrl_event: isize,
+}
+
+impl DirWatcher {
+    pub fn new(on_change: impl Fn() + Send + Sync + 'static) -> Self {
+        let state = std::sync::Arc::new(std::sync::Mutex::new((None::<PathBuf>, false)));
+        #[cfg(windows)]
+        let ctrl_event = unsafe {
+            use windows::Win32::System::Threading::CreateEventW;
+            CreateEventW(None, false, false, None)
+                .map(|h| h.0 as isize)
+                .unwrap_or(0)
+        };
+
+        #[cfg(windows)]
+        {
+            let st = std::sync::Arc::clone(&state);
+            let evt_raw = ctrl_event;
+            std::thread::spawn(move || {
+                use std::os::windows::ffi::OsStrExt;
+                use windows::core::PCWSTR;
+                use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+                use windows::Win32::Storage::FileSystem::{
+                    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED,
+                    FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_ATTRIBUTES,
+                    FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+                    FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+                    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+                    ReadDirectoryChangesW,
+                };
+                use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+                use windows::Win32::System::Threading::{
+                    CreateEventW, INFINITE, WaitForMultipleObjects, WaitForSingleObject,
+                };
+
+                let ctrl_evt = HANDLE(evt_raw as *mut core::ffi::c_void);
+                let io_evt = match unsafe { CreateEventW(None, true, false, None) } {
+                    Ok(h) => h,
+                    Err(_) => return,
+                };
+                let mut buf = vec![0u8; 32 * 1024];
+
+                loop {
+                    let (target_opt, stop) = match st.lock() {
+                        Ok(g) => (g.0.clone(), g.1),
+                        Err(_) => break,
+                    };
+                    if stop {
+                        break;
+                    }
+                    let Some(target) = target_opt else {
+                        unsafe {
+                            let _ = WaitForSingleObject(ctrl_evt, INFINITE);
+                        }
+                        continue;
+                    };
+
+                    let wide: Vec<u16> = target
+                        .as_os_str()
+                        .encode_wide()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    let dir_handle = unsafe {
+                        CreateFileW(
+                            PCWSTR(wide.as_ptr()),
+                            FILE_LIST_DIRECTORY.0,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            None,
+                            OPEN_EXISTING,
+                            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+                            None,
+                        )
+                    };
+                    let Ok(dir_handle) = dir_handle else {
+                        // Wait until path changes or stop is signaled
+                        unsafe {
+                            let _ = WaitForSingleObject(ctrl_evt, 2000);
+                        }
+                        continue;
+                    };
+
+                    let notify_flags = FILE_NOTIFY_CHANGE_FILE_NAME
+                        | FILE_NOTIFY_CHANGE_DIR_NAME
+                        | FILE_NOTIFY_CHANGE_ATTRIBUTES
+                        | FILE_NOTIFY_CHANGE_SIZE
+                        | FILE_NOTIFY_CHANGE_LAST_WRITE;
+
+                    loop {
+                        let mut ov = OVERLAPPED {
+                            hEvent: io_evt,
+                            ..Default::default()
+                        };
+                        let issued = unsafe {
+                            ReadDirectoryChangesW(
+                                dir_handle,
+                                buf.as_mut_ptr().cast(),
+                                buf.len() as u32,
+                                false,
+                                notify_flags,
+                                None,
+                                Some(&mut ov),
+                                None,
+                            )
+                        };
+                        if issued.is_err() {
+                            break;
+                        }
+                        let wait =
+                            unsafe { WaitForMultipleObjects(&[io_evt, ctrl_evt], false, INFINITE) };
+                        if wait == WAIT_OBJECT_0 {
+                            let mut bytes: u32 = 0;
+                            let ok = unsafe {
+                                GetOverlappedResult(dir_handle, &ov, &mut bytes, false)
+                            }
+                            .is_ok();
+                            if !ok {
+                                break;
+                            }
+                            // Debounce rapid bursts (e.g. extracting many files)
+                            unsafe {
+                                let _ = WaitForSingleObject(ctrl_evt, 60);
+                            }
+                            on_change();
+                            let (cur, stop) = match st.lock() {
+                                Ok(g) => (g.0.clone(), g.1),
+                                Err(_) => break,
+                            };
+                            if stop || cur.as_ref() != Some(&target) {
+                                break;
+                            }
+                        } else {
+                            // Control event fired (path changed or stopping)
+                            let _ = unsafe { CancelIoEx(dir_handle, Some(&ov)) };
+                            let mut bytes: u32 = 0;
+                            let _ =
+                                unsafe { GetOverlappedResult(dir_handle, &ov, &mut bytes, true) };
+                            break;
+                        }
+                    }
+
+                    let _ = unsafe { CloseHandle(dir_handle) };
+                }
+
+                let _ = unsafe { CloseHandle(io_evt) };
+                if evt_raw != 0 {
+                    let _ = unsafe { CloseHandle(ctrl_evt) };
+                }
+            });
+        }
+
+        #[cfg(not(windows))]
+        {
+            let _ = on_change;
+        }
+
+        Self {
+            state,
+            #[cfg(windows)]
+            ctrl_event,
+        }
+    }
+
+    pub fn watch(&self, path: PathBuf) {
+        let changed = if let Ok(mut g) = self.state.lock() {
+            if g.1 || g.0.as_ref() == Some(&path) {
+                false
+            } else {
+                g.0 = Some(path);
+                true
+            }
+        } else {
+            false
+        };
+        #[cfg(windows)]
+        if changed && self.ctrl_event != 0 {
+            unsafe {
+                let _ = windows::Win32::System::Threading::SetEvent(
+                    windows::Win32::Foundation::HANDLE(self.ctrl_event as *mut core::ffi::c_void),
+                );
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = changed;
+    }
+
+    pub fn stop(&self) {
+        if let Ok(mut g) = self.state.lock() {
+            g.1 = true;
+            g.0 = None;
+        }
+        #[cfg(windows)]
+        if self.ctrl_event != 0 {
+            unsafe {
+                let _ = windows::Win32::System::Threading::SetEvent(
+                    windows::Win32::Foundation::HANDLE(self.ctrl_event as *mut core::ffi::c_void),
+                );
+            }
+        }
+    }
+}
+
+impl Drop for DirWatcher {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 static EXTERNAL_DRAG_ACTIVE: std::sync::atomic::AtomicBool =
@@ -3083,5 +3908,55 @@ mod tests {
             description: "windows error: the source is in use by another process".to_string(),
         };
         assert!(!win_trash::is_trash_elevation_error(&sharing_violation, true));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_case_only_rename() {
+        let root = temp_test_dir("case_rename");
+        let file = create_file(&root, "hello.txt").unwrap();
+        let renamed = rename_item(&file, "HELLO.TXT").unwrap();
+        assert_eq!(renamed.file_name().and_then(|n| n.to_str()), Some("HELLO.TXT"));
+        assert!(renamed.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_create_shortcuts_native() {
+        let root = temp_test_dir("shortcut_native");
+        let file = create_file(&root, "sample.txt").unwrap();
+        fs::write(&file, b"hi").unwrap();
+        let created = create_shortcuts(std::slice::from_ref(&file), &root).unwrap();
+        assert_eq!(created.len(), 1);
+        assert!(created[0].exists());
+        assert!(fs::metadata(&created[0]).unwrap().len() > 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_parse_github_latest_release_json() {
+        let json = r#"{
+            "tag_name": "v0.3.64",
+            "assets": [
+                {
+                    "name": "rustdir.exe",
+                    "browser_download_url": "https://github.com/cutbypham/rustdir/releases/download/v0.3.64/rustdir.exe",
+                    "size": 1234567
+                },
+                {
+                    "name": "rustdir-v0.3.64-setup.exe",
+                    "browser_download_url": "https://github.com/cutbypham/rustdir/releases/download/v0.3.64/rustdir-v0.3.64-setup.exe",
+                    "size": 987654
+                }
+            ]
+        }"#;
+        let (tag, assets) = parse_github_latest_release_json(json).unwrap();
+        assert_eq!(tag, "v0.3.64");
+        assert_eq!(assets.len(), 2);
+        assert_eq!(assets[0].0, "rustdir.exe");
+        assert_eq!(assets[0].2, 1234567);
+        assert_eq!(assets[1].0, "rustdir-v0.3.64-setup.exe");
+        assert_eq!(assets[1].2, 987654);
     }
 }

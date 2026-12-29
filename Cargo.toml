@@ -1,6 +1,6 @@
 [package]
 name = "rustdir"
-version = "0.3.63"
+version = "0.3.64"
 edition = "2024"
 description = "A fast Windows file manager in Rust with Miller columns and Chrome-style vertical tabs."
 license = "Unlicense"
@@ -15,11 +15,14 @@ dirs = "7.0.0"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.101.0", features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_IO",
     "Win32_System_Ole",
     "Win32_System_Threading",
     "Win32_UI_Input_KeyboardAndMouse",
@@ -31,3 +34,4 @@ windows = { version = "0.62.2", features = [
 [profile.release]
 lto = "thin"
 codegen-units = 1
+strip = "symbols"

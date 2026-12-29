@@ -319,6 +319,49 @@ enum ArchiveJobResult {
     },
 }
 
+enum ArchiveQueueJob {
+    Extract {
+        archive: PathBuf,
+        into_subfolder: bool,
+    },
+    Compress {
+        sources: Vec<PathBuf>,
+        dest_dir: Option<PathBuf>,
+    },
+}
+
+enum FsBgJob {
+    Trash(Vec<PathBuf>),
+    Undo(UndoEntry),
+}
+
+enum FsBgOutcome {
+    Trashed {
+        msg: String,
+        targets: Vec<PathBuf>,
+    },
+    Undid(String),
+}
+
+struct RiverRow {
+    start: usize,
+    end: usize,
+    height: f32,
+    widths: Vec<f32>,
+    y: f32,
+}
+
+#[derive(Default)]
+struct RiverLayoutCache {
+    entries_ptr: usize,
+    entries_len: usize,
+    pending_new_folder: Option<(PathBuf, String)>,
+    row_inner_w_bits: u32,
+    thumb_size_bits: u32,
+    thumb_cache_gen: u64,
+    rows: Vec<RiverRow>,
+}
+
 struct TransferJobResult {
     is_move: bool,
     clear_clipboard: bool,
@@ -1550,11 +1593,13 @@ pub struct FileManagerApp {
     search_rx: Option<Receiver<(u64, usize, Vec<FileEntry>)>>,
 
     folder_sizes: HashMap<PathBuf, u64>,
+    folder_sizes_gen: u64,
     folder_size_requested: HashSet<PathBuf>,
     dir_size_queue: Arc<WorkStack<PathBuf>>,
     dir_size_rx: Receiver<(PathBuf, u64)>,
 
     thumb_cache: HashMap<PathBuf, egui::TextureHandle>,
+    thumb_cache_gen: u64,
     thumb_last_used: HashMap<PathBuf, u64>,
     thumb_tick: u64,
     thumb_requested: HashMap<PathBuf, (u64, Option<i64>)>,
@@ -1564,6 +1609,22 @@ pub struct FileManagerApp {
     egui_ctx: egui::Context,
     session_save_due: std::cell::Cell<Option<std::time::Instant>>,
     view_mode: ActiveViewMode,
+
+    river_cache: RiverLayoutCache,
+    ancestor_dir_cache: HashMap<
+        PathBuf,
+        (
+            Option<std::time::SystemTime>,
+            bool,
+            SortBy,
+            SortOrder,
+            Vec<FileEntry>,
+        ),
+    >,
+    selection_summary_cache: Option<(u64, usize, u64, usize, u64)>,
+
+    dir_watcher: fs_ops::DirWatcher,
+    dir_dirty: Arc<AtomicBool>,
 
     tabs_width: f32,
     pinned_height: f32,
@@ -1586,8 +1647,11 @@ pub struct FileManagerApp {
     last_auto_check: std::time::Instant,
     last_dir_mtime: Option<std::time::SystemTime>,
     archive_rx: Option<Receiver<Result<ArchiveJobResult, String>>>,
-    extract_queue: std::collections::VecDeque<(PathBuf, bool)>,
+    archive_queue: VecDeque<ArchiveQueueJob>,
     transfer_rx: Option<Receiver<Result<TransferJobResult, String>>>,
+    transfer_queue: VecDeque<(bool, bool, Vec<PathBuf>, PathBuf)>,
+    fs_job_rx: Option<Receiver<Result<FsBgOutcome, String>>>,
+    fs_job_queue: VecDeque<FsBgJob>,
     task_progress_rx: Option<Receiver<TaskProgress>>,
     task_progress: Option<TaskProgress>,
     update_available: Option<UpdateInfo>,
@@ -1778,6 +1842,14 @@ impl FileManagerApp {
         }
         drop(thumb_worker_tx);
 
+        let dir_dirty = Arc::new(AtomicBool::new(false));
+        let dir_dirty_cb = Arc::clone(&dir_dirty);
+        let dir_watcher_ctx = cc.egui_ctx.clone();
+        let dir_watcher = fs_ops::DirWatcher::new(move || {
+            dir_dirty_cb.store(true, Ordering::Release);
+            dir_watcher_ctx.request_repaint();
+        });
+
         let mut app = Self {
             tabs,
             active_tab,
@@ -1802,10 +1874,12 @@ impl FileManagerApp {
             search_gen: Arc::new(AtomicU64::new(0)),
             search_rx: None,
             folder_sizes: HashMap::new(),
+            folder_sizes_gen: 0,
             folder_size_requested: HashSet::new(),
             dir_size_queue,
             dir_size_rx,
             thumb_cache: HashMap::new(),
+            thumb_cache_gen: 0,
             thumb_last_used: HashMap::new(),
             thumb_tick: 0,
             thumb_requested: HashMap::new(),
@@ -1815,6 +1889,11 @@ impl FileManagerApp {
             egui_ctx: cc.egui_ctx.clone(),
             session_save_due: std::cell::Cell::new(None),
             view_mode: init_view_mode,
+            river_cache: RiverLayoutCache::default(),
+            ancestor_dir_cache: HashMap::new(),
+            selection_summary_cache: None,
+            dir_watcher,
+            dir_dirty,
             tabs_width: session.tabs_width,
             pinned_height: session.pinned_height,
             name_col_width: session.name_col_width,
@@ -1835,8 +1914,11 @@ impl FileManagerApp {
             last_dir_mtime: None,
             closed_tabs: Vec::new(),
             archive_rx: None,
-            extract_queue: std::collections::VecDeque::new(),
+            archive_queue: VecDeque::new(),
             transfer_rx: None,
+            transfer_queue: VecDeque::new(),
+            fs_job_rx: None,
+            fs_job_queue: VecDeque::new(),
             task_progress_rx: None,
             task_progress: None,
             update_available: None,
@@ -2178,6 +2260,7 @@ impl FileManagerApp {
 
     fn reload_active_tab_inner(&mut self, rebuild_ancestors: bool) {
         self.apply_sort_for_current_path();
+        self.dir_watcher.watch(self.tab().current_path.clone());
         self.last_dir_mtime = std::fs::metadata(&self.tab().current_path)
             .and_then(|m| m.modified())
             .ok();
@@ -2275,8 +2358,42 @@ impl FileManagerApp {
                 .get(&dir_path)
                 .copied()
                 .unwrap_or((SortBy::Name, SortOrder::Asc));
-            let mut entries = read_dir_entries(&dir_path, show_hidden, "", s_by, s_ord)
-                .unwrap_or_default();
+            let mtime = std::fs::metadata(&dir_path)
+                .and_then(|m| m.modified())
+                .ok();
+            let mut entries = if let Some((c_mtime, c_hidden, c_by, c_ord, c_entries)) =
+                self.ancestor_dir_cache.get(&dir_path)
+                && mtime.is_some()
+                && *c_mtime == mtime
+                && *c_hidden == show_hidden
+                && *c_by == s_by
+                && *c_ord == s_ord
+            {
+                c_entries.clone()
+            } else {
+                let mut loaded = read_dir_entries(&dir_path, show_hidden, "", s_by, s_ord)
+                    .unwrap_or_default();
+                if s_by == SortBy::Size {
+                    fs_ops::sort_entries(
+                        &mut loaded,
+                        "",
+                        s_by,
+                        s_ord,
+                        Some(&self.folder_sizes),
+                        &self.favorites,
+                    );
+                } else {
+                    fs_ops::sort_entries_by_favorites(&mut loaded, &self.favorites);
+                }
+                if self.ancestor_dir_cache.len() >= 64 {
+                    self.ancestor_dir_cache.clear();
+                }
+                self.ancestor_dir_cache.insert(
+                    dir_path.clone(),
+                    (mtime, show_hidden, s_by, s_ord, loaded.clone()),
+                );
+                loaded
+            };
             if s_by == SortBy::Size {
                 fs_ops::sort_entries(
                     &mut entries,
@@ -2286,8 +2403,6 @@ impl FileManagerApp {
                     Some(&self.folder_sizes),
                     &self.favorites,
                 );
-            } else {
-                fs_ops::sort_entries_by_favorites(&mut entries, &self.favorites);
             }
             cols.push((dir_path, entries));
         }
@@ -2298,7 +2413,10 @@ impl FileManagerApp {
         self.drives = fs_ops::list_drives();
         self.dir_size_queue.clear();
         self.folder_sizes.clear();
+        self.folder_sizes_gen = self.folder_sizes_gen.wrapping_add(1);
         self.folder_size_requested.clear();
+        self.ancestor_dir_cache.clear();
+        self.selection_summary_cache = None;
         self.thumb_queue.clear();
         self.thumb_requested.clear();
         self.thumb_retry.clear();
@@ -2440,6 +2558,115 @@ impl FileManagerApp {
         });
     }
 
+    fn start_compress(
+        &mut self,
+        ctx: &egui::Context,
+        sources: Vec<PathBuf>,
+        dest_dir: Option<PathBuf>,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        let (ptx, prx) = mpsc::channel();
+        self.archive_rx = Some(rx);
+        self.task_progress_rx = Some(prx);
+        self.task_progress = Some(TaskProgress {
+            label: "Zipping".to_string(),
+            done: 0,
+            total: 0,
+            current_item: String::new(),
+        });
+        self.set_status("Zipping...", false);
+        let ctx_rep = ctx.clone();
+        std::thread::spawn(move || {
+            let res = fs_ops::compress_to_zip_with_progress(
+                &sources,
+                dest_dir.as_deref(),
+                Some(&ptx),
+            )
+            .map(|zip_path| {
+                let name = zip_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("archive.zip");
+                ArchiveJobResult::Compressed(format!("Created '{name}'"))
+            });
+            let _ = tx.send(res);
+            ctx_rep.request_repaint();
+        });
+    }
+
+    fn start_fs_job(&mut self, ctx: &egui::Context, job: FsBgJob) {
+        if self.fs_job_rx.is_some() {
+            self.fs_job_queue.push_back(job);
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.fs_job_rx = Some(rx);
+        let ctx_rep = ctx.clone();
+        match job {
+            FsBgJob::Trash(targets) => {
+                self.set_status("Moving to Recycle Bin...", false);
+                std::thread::spawn(move || {
+                    let res = fs_ops::trash_items(&targets).map(|n| FsBgOutcome::Trashed {
+                        msg: format!("Moved {n} item(s) to Recycle Bin"),
+                        targets,
+                    });
+                    let _ = tx.send(res);
+                    ctx_rep.request_repaint();
+                });
+            }
+            FsBgJob::Undo(entry) => {
+                self.set_status("Undoing...", false);
+                std::thread::spawn(move || {
+                    let res: Result<String, String> = match entry.action {
+                        UndoAction::Trash(paths) => restore_from_trash(&paths)
+                            .map(|n| format!("Restored {n} item(s) from Recycle Bin")),
+                        UndoAction::Move(pairs) => {
+                            let mut count = 0;
+                            let mut err = None;
+                            for (orig, moved) in pairs {
+                                if moved.exists() {
+                                    if let Some(parent) = orig.parent() {
+                                        if let Err(e) = fs_ops::move_items(&[moved], parent) {
+                                            err = Some(e);
+                                            break;
+                                        }
+                                        count += 1;
+                                    }
+                                }
+                            }
+                            if let Some(e) = err {
+                                Err(e)
+                            } else {
+                                Ok(format!("Undid move ({count} item(s))"))
+                            }
+                        }
+                        UndoAction::Rename { from, to } => {
+                            if let Some(orig_name) = from.file_name().and_then(|n| n.to_str()) {
+                                fs_ops::rename_item(&to, orig_name)
+                                    .map(|_| format!("Restored name '{orig_name}'"))
+                            } else {
+                                Err("Cannot restore original name".to_string())
+                            }
+                        }
+                        UndoAction::Extract(paths) => {
+                            let existing: Vec<PathBuf> =
+                                paths.into_iter().filter(|p| p.exists()).collect();
+                            if existing.is_empty() {
+                                Ok("Nothing to undo".to_string())
+                            } else {
+                                fs_ops::trash_items(&existing).map(|n| {
+                                    format!("Undid extract (moved {n} item(s) to Recycle Bin)")
+                                })
+                            }
+                        }
+                    };
+                    let _ = tx.send(res.map(FsBgOutcome::Undid));
+                    ctx_rep.request_repaint();
+                });
+            }
+        }
+    }
+
     fn execute_transfer(
         &mut self,
         ctx: &egui::Context,
@@ -2457,6 +2684,12 @@ impl FileManagerApp {
             sources
         };
         if sources.is_empty() {
+            return;
+        }
+        if self.transfer_rx.is_some() {
+            self.transfer_queue
+                .push_back((is_move, clear_clipboard, sources, dest_dir));
+            self.set_status("Queued transfer...", false);
             return;
         }
 
@@ -2677,25 +2910,8 @@ impl FileManagerApp {
             }
             PendingAction::RequestTrash(targets) => {
                 if !targets.is_empty() {
-                    match fs_ops::trash_items(&targets) {
-                        Ok(n) => {
-                            let tab = &mut self.tabs[self.active_tab];
-                            tab.selected.clear();
-                            let msg = format!("Moved {n} item(s) to Recycle Bin");
-                            self.undo_stack.push(UndoEntry {
-                                label: msg.clone(),
-                                action: UndoAction::Trash(targets),
-                                created_at: std::time::Instant::now(),
-                            });
-                            self.show_undo_toast = true;
-                            self.reload_active_tab();
-                            self.set_status(msg, false);
-                        }
-                        Err(e) => {
-                            self.reload_active_tab();
-                            self.set_status(e, true);
-                        }
-                    }
+                    self.tabs[self.active_tab].selected.clear();
+                    self.start_fs_job(ctx, FsBgJob::Trash(targets));
                 }
             }
             PendingAction::CopyPath(p) => {
@@ -2710,59 +2926,8 @@ impl FileManagerApp {
             }
             PendingAction::Undo => {
                 if let Some(entry) = self.undo_stack.pop() {
-                    let res: Result<String, String> = match entry.action {
-                        UndoAction::Trash(paths) => restore_from_trash(&paths)
-                            .map(|n| format!("Restored {n} item(s) from Recycle Bin")),
-                        UndoAction::Move(pairs) => {
-                            let mut count = 0;
-                            let mut err = None;
-                            for (orig, moved) in pairs {
-                                if moved.exists() {
-                                    if let Some(parent) = orig.parent() {
-                                        if let Err(e) = fs_ops::move_items(&[moved], parent) {
-                                            err = Some(e);
-                                            break;
-                                        }
-                                        count += 1;
-                                    }
-                                }
-                            }
-                            if let Some(e) = err {
-                                Err(e)
-                            } else {
-                                Ok(format!("Undid move ({count} item(s))"))
-                            }
-                        }
-                        UndoAction::Rename { from, to } => {
-                            if let Some(orig_name) = from.file_name().and_then(|n| n.to_str()) {
-                                fs_ops::rename_item(&to, orig_name)
-                                    .map(|_| format!("Restored name '{orig_name}'"))
-                            } else {
-                                Err("Cannot restore original name".to_string())
-                            }
-                        }
-                        UndoAction::Extract(paths) => {
-                            let existing: Vec<PathBuf> =
-                                paths.into_iter().filter(|p| p.exists()).collect();
-                            if existing.is_empty() {
-                                Ok("Nothing to undo".to_string())
-                            } else {
-                                fs_ops::trash_items(&existing)
-                                    .map(|n| format!("Undid extract (moved {n} item(s) to Recycle Bin)"))
-                            }
-                        }
-                    };
                     self.show_undo_toast = false;
-                    match res {
-                        Ok(msg) => {
-                            self.reload_active_tab();
-                            self.set_status(msg, false);
-                        }
-                        Err(e) => {
-                            self.reload_active_tab();
-                            self.set_status(e, true);
-                        }
-                    }
+                    self.start_fs_job(ctx, FsBgJob::Undo(entry));
                 }
             }
             PendingAction::Refresh => self.refresh_all(),
@@ -2779,6 +2944,7 @@ impl FileManagerApp {
                     }
                 }
                 if changed > 0 {
+                    self.ancestor_dir_cache.clear();
                     self.save_session();
                     self.reload_active_tab_inner(true);
                     let msg = match (add, changed) {
@@ -2821,34 +2987,13 @@ impl FileManagerApp {
                 }));
             }
             PendingAction::CompressToZip(sources, dest_dir) => {
-                let (tx, rx) = mpsc::channel();
-                let (ptx, prx) = mpsc::channel();
-                self.archive_rx = Some(rx);
-                self.task_progress_rx = Some(prx);
-                self.task_progress = Some(TaskProgress {
-                    label: "Zipping".to_string(),
-                    done: 0,
-                    total: 0,
-                    current_item: String::new(),
-                });
-                self.set_status("Zipping...", false);
-                let ctx_rep = ctx.clone();
-                std::thread::spawn(move || {
-                    let res = fs_ops::compress_to_zip_with_progress(
-                        &sources,
-                        dest_dir.as_deref(),
-                        Some(&ptx),
-                    )
-                    .map(|zip_path| {
-                        let name = zip_path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("archive.zip");
-                        ArchiveJobResult::Compressed(format!("Created '{name}'"))
-                    });
-                    let _ = tx.send(res);
-                    ctx_rep.request_repaint();
-                });
+                if self.archive_rx.is_some() || self.modal.is_some() {
+                    self.archive_queue
+                        .push_back(ArchiveQueueJob::Compress { sources, dest_dir });
+                    self.set_status("Queued ZIP...", false);
+                } else {
+                    self.start_compress(ctx, sources, dest_dir);
+                }
             }
             PendingAction::CreateShortcuts(sources, dest) => {
                 match fs_ops::create_shortcuts(&sources, &dest) {
@@ -2872,7 +3017,10 @@ impl FileManagerApp {
                 into_subfolder,
             } => {
                 if self.archive_rx.is_some() || self.modal.is_some() {
-                    self.extract_queue.push_back((archive, into_subfolder));
+                    self.archive_queue.push_back(ArchiveQueueJob::Extract {
+                        archive,
+                        into_subfolder,
+                    });
                 } else {
                     self.start_extract(ctx, archive, into_subfolder, None);
                 }
@@ -4961,73 +5109,93 @@ impl FileManagerApp {
                     let tile_gap = 6.0f32;
                     let target_h = (self.thumb_size * 0.90).clamp(80.0, 320.0);
 
-                    struct RiverRow {
-                        start: usize,
-                        end: usize,
-                        height: f32,
-                        widths: Vec<f32>,
-                        y: f32,
-                    }
+                    let pending_new_folder = self
+                        .inline_rename
+                        .as_ref()
+                        .filter(|r| r.is_new_folder)
+                        .map(|r| (r.target.clone(), r.input.clone()));
+                    let entries_ptr = std::sync::Arc::as_ptr(&entries) as usize;
+                    let entries_len = entries.len();
+                    let row_inner_w_bits = row_inner_w.to_bits();
+                    let thumb_size_bits = self.thumb_size.to_bits();
+                    let cache_hit = self.river_cache.entries_ptr == entries_ptr
+                        && self.river_cache.entries_len == entries_len
+                        && self.river_cache.pending_new_folder == pending_new_folder
+                        && self.river_cache.row_inner_w_bits == row_inner_w_bits
+                        && self.river_cache.thumb_size_bits == thumb_size_bits
+                        && self.river_cache.thumb_cache_gen == self.thumb_cache_gen;
 
-                    let mut river_rows: Vec<RiverRow> = Vec::new();
-                    let mut cur_start = 0usize;
-                    let mut cur_aspects: Vec<f32> = Vec::new();
-                    let mut sum_w = 0.0f32;
-                    let mut cur_y = 0.0f32;
+                    if !cache_hit {
+                        let mut river_rows: Vec<RiverRow> = Vec::new();
+                        let mut cur_start = 0usize;
+                        let mut cur_aspects: Vec<f32> = Vec::new();
+                        let mut sum_w = 0.0f32;
+                        let mut cur_y = 0.0f32;
 
-                    for (idx, entry) in entries.iter().enumerate() {
-                        let aspect = self
-                            .thumb_cache
-                            .get(&entry.path)
-                            .map(|tex| {
-                                let sz = tex.resolution_vec2();
-                                (sz.x / sz.y.max(1.0)).clamp(0.45, 2.6)
-                            })
-                            .unwrap_or(1.15);
-                        let item_w = target_h * aspect;
-                        cur_aspects.push(aspect);
-                        sum_w += item_w;
+                        for (idx, entry) in entries.iter().enumerate() {
+                            let aspect = self
+                                .thumb_cache
+                                .get(&entry.path)
+                                .map(|tex| {
+                                    let sz = tex.resolution_vec2();
+                                    (sz.x / sz.y.max(1.0)).clamp(0.45, 2.6)
+                                })
+                                .unwrap_or(1.15);
+                            let item_w = target_h * aspect;
+                            cur_aspects.push(aspect);
+                            sum_w += item_w;
 
-                        let count = cur_aspects.len();
-                        let gaps = tile_gap * (count.saturating_sub(1) as f32);
-                        let avail = (row_inner_w - gaps).max(80.0);
-                        if sum_w >= avail {
-                            let row_h = (target_h * (avail / sum_w))
-                                .clamp(target_h * 0.60, target_h * 1.45);
-                            let mut widths: Vec<f32> =
-                                cur_aspects.iter().map(|a| (row_h * a).max(48.0)).collect();
-                            let used: f32 = widths.iter().sum();
-                            if let Some(last) = widths.last_mut() {
-                                *last = (*last + (avail - used)).max(48.0);
+                            let count = cur_aspects.len();
+                            let gaps = tile_gap * (count.saturating_sub(1) as f32);
+                            let avail = (row_inner_w - gaps).max(80.0);
+                            if sum_w >= avail {
+                                let row_h = (target_h * (avail / sum_w))
+                                    .clamp(target_h * 0.60, target_h * 1.45);
+                                let mut widths: Vec<f32> =
+                                    cur_aspects.iter().map(|a| (row_h * a).max(48.0)).collect();
+                                let used: f32 = widths.iter().sum();
+                                if let Some(last) = widths.last_mut() {
+                                    *last = (*last + (avail - used)).max(48.0);
+                                }
+                                river_rows.push(RiverRow {
+                                    start: cur_start,
+                                    end: idx + 1,
+                                    height: row_h,
+                                    widths,
+                                    y: cur_y,
+                                });
+                                cur_y += row_h + tile_gap;
+                                cur_start = idx + 1;
+                                cur_aspects.clear();
+                                sum_w = 0.0;
                             }
+                        }
+                        if !cur_aspects.is_empty() {
+                            let widths: Vec<f32> = cur_aspects
+                                .iter()
+                                .map(|a| (target_h * a).max(48.0))
+                                .collect();
                             river_rows.push(RiverRow {
                                 start: cur_start,
-                                end: idx + 1,
-                                height: row_h,
+                                end: entries.len(),
+                                height: target_h,
                                 widths,
                                 y: cur_y,
                             });
-                            cur_y += row_h + tile_gap;
-                            cur_start = idx + 1;
-                            cur_aspects.clear();
-                            sum_w = 0.0;
                         }
+                        self.river_cache = RiverLayoutCache {
+                            entries_ptr,
+                            entries_len,
+                            pending_new_folder,
+                            row_inner_w_bits,
+                            thumb_size_bits,
+                            thumb_cache_gen: self.thumb_cache_gen,
+                            rows: river_rows,
+                        };
                     }
-                    if !cur_aspects.is_empty() {
-                        let widths: Vec<f32> = cur_aspects
-                            .iter()
-                            .map(|a| (target_h * a).max(48.0))
-                            .collect();
-                        river_rows.push(RiverRow {
-                            start: cur_start,
-                            end: entries.len(),
-                            height: target_h,
-                            widths,
-                            y: cur_y,
-                        });
-                    }
+                    let river_rows = std::mem::take(&mut self.river_cache.rows);
 
-                    egui::ScrollArea::vertical()
+                    let out = egui::ScrollArea::vertical()
                         .id_salt("details_rows_scroll")
                         .animated(false)
                         .show_viewport(ui, |ui, viewport| {
@@ -5406,7 +5574,9 @@ impl FileManagerApp {
                                     egui::Sense::hover(),
                                 );
                             }
-                        })
+                        });
+                    self.river_cache.rows = river_rows;
+                    out
                 } else {
                     let row_h = 24.0f32;
                     egui::ScrollArea::vertical()
@@ -6184,6 +6354,7 @@ impl FileManagerApp {
 impl Drop for FileManagerApp {
     fn drop(&mut self) {
         self.drive_watch_stop.store(true, Ordering::Relaxed);
+        self.dir_watcher.stop();
         self.dir_size_queue.close();
         self.thumb_queue.close();
     }
@@ -6192,9 +6363,11 @@ impl Drop for FileManagerApp {
 impl eframe::App for FileManagerApp {
     fn on_exit(&mut self) {
         self.drive_watch_stop.store(true, Ordering::Relaxed);
+        self.dir_watcher.stop();
         self.dir_size_queue.close();
         self.thumb_queue.close();
-        self.save_session();
+        self.session_save_due.set(None);
+        self.write_session();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -6227,6 +6400,7 @@ impl eframe::App for FileManagerApp {
                 updated_active_dir_size = true;
             }
             self.folder_sizes.insert(dir, sz);
+            self.folder_sizes_gen = self.folder_sizes_gen.wrapping_add(1);
         }
         if updated_active_dir_size && self.sort_by == SortBy::Size {
             let tab = &mut self.tabs[self.active_tab];
@@ -6285,8 +6459,16 @@ impl eframe::App for FileManagerApp {
             }
         }
         if self.archive_rx.is_none() && self.modal.is_none() {
-            if let Some((next_archive, into_sub)) = self.extract_queue.pop_front() {
-                self.start_extract(&ctx, next_archive, into_sub, None);
+            if let Some(next_job) = self.archive_queue.pop_front() {
+                match next_job {
+                    ArchiveQueueJob::Extract {
+                        archive,
+                        into_subfolder,
+                    } => self.start_extract(&ctx, archive, into_subfolder, None),
+                    ArchiveQueueJob::Compress { sources, dest_dir } => {
+                        self.start_compress(&ctx, sources, dest_dir)
+                    }
+                }
             }
         }
         if let Some(rx) = &self.update_check_rx {
@@ -6411,6 +6593,49 @@ impl eframe::App for FileManagerApp {
                 }
             }
         }
+        if self.transfer_rx.is_none() {
+            if let Some((is_move, clear_clip, sources, dest_dir)) = self.transfer_queue.pop_front() {
+                self.execute_transfer(&ctx, is_move, clear_clip, sources, dest_dir);
+            }
+        }
+        if let Some(rx) = &self.fs_job_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.fs_job_rx = None;
+                    match res {
+                        Ok(FsBgOutcome::Trashed { msg, targets }) => {
+                            self.undo_stack.push(UndoEntry {
+                                label: msg.clone(),
+                                action: UndoAction::Trash(targets),
+                                created_at: std::time::Instant::now(),
+                            });
+                            self.show_undo_toast = true;
+                            self.reload_active_tab();
+                            self.set_status(msg, false);
+                        }
+                        Ok(FsBgOutcome::Undid(msg)) => {
+                            self.reload_active_tab();
+                            self.set_status(msg, false);
+                        }
+                        Err(e) => {
+                            self.reload_active_tab();
+                            self.set_status(e, true);
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.fs_job_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                }
+            }
+        }
+        if self.fs_job_rx.is_none() {
+            if let Some(next_job) = self.fs_job_queue.pop_front() {
+                self.start_fs_job(&ctx, next_job);
+            }
+        }
         let mut uploaded_thumbs = 0usize;
         while uploaded_thumbs < MAX_THUMBS_PER_FRAME {
             let Ok((path, maybe_img)) = self.thumb_rx.try_recv() else {
@@ -6425,6 +6650,7 @@ impl eframe::App for FileManagerApp {
                     );
                     self.thumb_tick = self.thumb_tick.wrapping_add(1);
                     self.thumb_cache.insert(path.clone(), tex);
+                    self.thumb_cache_gen = self.thumb_cache_gen.wrapping_add(1);
                     self.thumb_last_used.insert(path.clone(), self.thumb_tick);
                     self.thumb_retry.remove(&path);
                     uploaded_thumbs += 1;
@@ -6445,6 +6671,7 @@ impl eframe::App for FileManagerApp {
         if uploaded_thumbs >= MAX_THUMBS_PER_FRAME {
             ctx.request_repaint();
         }
+        let thumb_len_before = self.thumb_cache.len();
         evict_oldest_thumbs(
             &mut self.thumb_cache,
             &mut self.thumb_last_used,
@@ -6452,6 +6679,9 @@ impl eframe::App for FileManagerApp {
             MAX_MEM_THUMBS,
             MEM_THUMB_EVICT_TARGET,
         );
+        if self.thumb_cache.len() != thumb_len_before {
+            self.thumb_cache_gen = self.thumb_cache_gen.wrapping_add(1);
+        }
         if !self.thumb_retry.is_empty() {
             let now = std::time::Instant::now();
             let mut retry_paths = Vec::new();
@@ -6475,34 +6705,37 @@ impl eframe::App for FileManagerApp {
             }
         }
 
-        // Fast lazy auto-refresh when files are added/removed/renamed externally
-        if !self.tab().recursive_search
-            && self.modal.is_none()
-            && self.last_auto_check.elapsed() >= std::time::Duration::from_secs(1)
-        {
-            self.last_auto_check = std::time::Instant::now();
-            let cur_mtime = std::fs::metadata(&self.tab().current_path)
-                .and_then(|m| m.modified())
-                .ok();
-            let active_syncing = self
-                .tab()
-                .entries
+        // Event-driven auto-refresh via ReadDirectoryChangesW; only poll at 1s when a cloud item is Syncing.
+        let active_syncing = self
+            .tab()
+            .entries
+            .iter()
+            .any(|e| e.sync_status == CloudSyncStatus::Syncing);
+        let ancestor_syncing = self.tab().ancestor_columns.iter().any(|(_, items)| {
+            items
                 .iter()
-                .any(|e| e.sync_status == CloudSyncStatus::Syncing);
-            let ancestor_syncing = self.tab().ancestor_columns.iter().any(|(_, items)| {
-                items
-                    .iter()
-                    .any(|e| e.sync_status == CloudSyncStatus::Syncing)
-            });
-            if ancestor_syncing || (cur_mtime != self.last_dir_mtime && cur_mtime.is_none()) {
-                self.last_dir_mtime = cur_mtime;
-                self.reload_active_tab();
-            } else if cur_mtime != self.last_dir_mtime || active_syncing {
-                self.last_dir_mtime = cur_mtime;
-                self.reload_active_tab_filter_only();
+                .any(|e| e.sync_status == CloudSyncStatus::Syncing)
+        });
+        let dir_changed = !self.tab().recursive_search
+            && self.modal.is_none()
+            && self.dir_dirty.swap(false, Ordering::AcqRel);
+        if dir_changed {
+            self.last_auto_check = std::time::Instant::now();
+            self.reload_active_tab_filter_only();
+        } else if (active_syncing || ancestor_syncing)
+            && !self.tab().recursive_search
+            && self.modal.is_none()
+        {
+            if self.last_auto_check.elapsed() >= std::time::Duration::from_secs(1) {
+                self.last_auto_check = std::time::Instant::now();
+                if ancestor_syncing {
+                    self.reload_active_tab();
+                } else {
+                    self.reload_active_tab_filter_only();
+                }
             }
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }
-        ctx.request_repaint_after(std::time::Duration::from_secs(1));
 
         let mut completed_search = None;
         if let Some(rx) = &self.search_rx {
@@ -6589,22 +6822,38 @@ impl eframe::App for FileManagerApp {
                 let tab = self.tab();
                 if !tab.selected.is_empty() {
                     ui.separator();
-                    let sel_size: u64 = tab
-                        .entries
-                        .iter()
-                        .filter(|e| tab.selected.contains(&e.path))
-                        .map(|e| {
-                            if e.is_dir {
-                                self.folder_sizes.get(&e.path).copied().unwrap_or(0)
-                            } else {
-                                e.size
-                            }
-                        })
-                        .sum();
+                    let entries_ptr = std::sync::Arc::as_ptr(&tab.entries) as usize;
+                    let sel_len = tab.selected.len();
+                    let sel_size: u64 = match self.selection_summary_cache {
+                        Some((cid, cptr, cfgen, clen, cbytes))
+                            if cid == tab.id
+                                && cptr == entries_ptr
+                                && cfgen == self.folder_sizes_gen
+                                && clen == sel_len =>
+                        {
+                            cbytes
+                        }
+                        _ => {
+                            let total: u64 = tab
+                                .entries
+                                .iter()
+                                .filter(|e| tab.selected.contains(&e.path))
+                                .map(|e| {
+                                    if e.is_dir {
+                                        self.folder_sizes.get(&e.path).copied().unwrap_or(0)
+                                    } else {
+                                        e.size
+                                    }
+                                })
+                                .sum();
+                            self.selection_summary_cache =
+                                Some((tab.id, entries_ptr, self.folder_sizes_gen, sel_len, total));
+                            total
+                        }
+                    };
                     ui.label(
                         egui::RichText::new(format!(
-                            "{} selected ({})",
-                            tab.selected.len(),
+                            "{sel_len} selected ({})",
                             format_size(sel_size)
                         ))
                         .size(11.5),
@@ -6879,17 +7128,23 @@ impl eframe::App for FileManagerApp {
 
         // External files dropped from Windows Explorer
         if ctx.input(|i| !i.raw.dropped_files.is_empty()) {
-            let cur_tab_dir = self.tab().current_path.clone();
+            let target_dir = drop_target
+                .clone()
+                .unwrap_or_else(|| self.tab().current_path.clone());
             let external_dropped: Vec<PathBuf> = ctx.input(|i| {
                 i.raw
                     .dropped_files
                     .iter()
                     .map(|f| f.path().to_path_buf())
-                    .filter(|p| p != &cur_tab_dir && p.parent() != Some(cur_tab_dir.as_path()))
+                    .filter(|p| {
+                        !p.as_os_str().is_empty()
+                            && p != &target_dir
+                            && p.parent() != Some(target_dir.as_path())
+                    })
                     .collect()
             });
             if !external_dropped.is_empty() {
-                actions.push(PendingAction::CopyTo(external_dropped, cur_tab_dir));
+                actions.push(PendingAction::CopyTo(external_dropped, target_dir));
             }
         }
 
